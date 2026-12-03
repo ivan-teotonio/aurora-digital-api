@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import type { ErrorRequestHandler } from 'express';
 import { ZodError } from 'zod';
 
+import { PaymentProviderError } from '../../integrations/payment-gateway';
 import { logger } from '../logger';
 import { AppError } from './app-error';
 
@@ -25,6 +26,14 @@ function mapError(error: unknown): MappedError {
       code: error.code,
       message: error.message,
       details: error.details,
+    };
+  }
+
+  if (error instanceof PaymentProviderError) {
+    return {
+      statusCode: error.httpStatus,
+      code: error.code,
+      message: error.message,
     };
   }
 

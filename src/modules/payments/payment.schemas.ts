@@ -38,7 +38,19 @@ export const idempotencyKeySchema = z
   .min(1, 'Idempotency-Key não pode ser vazio')
   .max(100, 'Idempotency-Key deve ter no máximo 100 caracteres');
 
+export const SIMULATION_OUTCOMES = [
+  'APPROVED',
+  'DECLINED',
+  'CANCELED',
+] as const;
+
+export const simulatePaymentSchema = z.object({
+  outcome: z.enum(SIMULATION_OUTCOMES),
+});
+
 export type CreatePaymentInput = z.infer<typeof createPaymentSchema>;
 export type PaymentParams = z.infer<typeof paymentParamsSchema>;
 export type OrderPaymentParams = z.infer<typeof orderPaymentParamsSchema>;
 export type ListPaymentsQuery = z.infer<typeof listPaymentsQuerySchema>;
+export type SimulatePaymentInput = z.infer<typeof simulatePaymentSchema>;
+export type SimulationOutcome = SimulatePaymentInput['outcome'];

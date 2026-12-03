@@ -1,29 +1,41 @@
 import { Router } from 'express';
 
+import type { PaymentGateway } from '../../integrations/payment-gateway';
 import { validate } from '../../shared/http/validate';
-import { orderController } from './order.controller';
+import { createOrderController } from './order.controller';
 import {
   createOrderSchema,
   listOrdersQuerySchema,
   orderParamsSchema,
 } from './order.schemas';
 
-export const orderRoutes = Router();
+export function createOrderRoutes(gateway: PaymentGateway): Router {
+  const routes = Router();
+  const controller = createOrderController(gateway);
 
-orderRoutes.post(
-  '/',
-  validate({ body: createOrderSchema }),
-  orderController.create,
-);
+  routes.post(
+    '/',
+    validate({ body: createOrderSchema }),
+    controller.create,
+  );
 
-orderRoutes.get(
-  '/',
-  validate({ query: listOrdersQuerySchema }),
-  orderController.list,
-);
+  routes.get(
+    '/',
+    validate({ query: listOrdersQuerySchema }),
+    controller.list,
+  );
 
-orderRoutes.get(
-  '/:id',
-  validate({ params: orderParamsSchema }),
-  orderController.getById,
-);
+  routes.get(
+    '/:id',
+    validate({ params: orderParamsSchema }),
+    controller.getById,
+  );
+
+  routes.post(
+    '/:id/cancel',
+    validate({ params: orderParamsSchema }),
+    controller.cancel,
+  );
+
+  return routes;
+}

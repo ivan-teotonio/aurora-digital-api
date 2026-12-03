@@ -55,6 +55,12 @@ export interface OrderListResult {
   total: number;
 }
 
+export interface CancelOrderOutcome {
+  orderStatus: OrderStatus;
+  canceled: boolean;
+  providerPaymentId: string | null;
+}
+
 export const orderRepository = {
   findCustomerById(id: string): Promise<Customer | null> {
     return prisma.customer.findUnique({ where: { id } });
@@ -104,5 +110,79 @@ export const orderRepository = {
     ]);
 
     return { items, total };
+  },
+
+  cancelWithPendingPayment(
+    orderId: string,
+  ): Promise<CancelOrderOutcome | null> {
+    return prisma.$transaction(async (tx) => {
+      const order = await tx.order.findUnique({
+        where: { id: orderId },
+        select: { status: true },
+      });
+
+      if (!order) {
+        return null;
+      }
+
+      if (order.status !== 'PENDING_PAYMENT') {
+        return {
+          orderStatus: order.status,
+          canceled: false,
+          providerPaymentId: null,
+        };
+      }
+
+      const pending = await tx.payment.findFirst({
+        where: { orderId, status: 'PENDING' },
+      });
+
+      const updatedOrder = await tx.order.updateMany({
+        where: { id: orderId, status: 'PENDING_PAYMENT' },
+        data: { status: 'CANCELED' },
+      });
+
+      if (updatedOrder.count === 0) {
+        const current = await tx.order.findUniqueOrThrow({
+          where: { id: orderId },
+          select: { status: true },
+        });
+
+        return {
+          orderStatus: current.status,
+          canceled: false,
+          providerPaymentId: null,
+        };
+      }
+
+      let providerPaymentId: string | null = null;
+
+      if (pending) {
+        const updatedPayment = await tx.payment.updateMany({
+          where: { id: pending.id, status: 'PENDING' },
+          data: { status: 'CANCELED' },
+        });
+
+        if (updatedPayment.count === 1) {
+          providerPaymentId = pending.providerPaymentId;
+
+          await tx.paymentEvent.create({
+            data: {
+              paymentId: pending.id,
+              fromStatus: 'PENDING',
+              toStatus: 'CANCELED',
+              source: 'API',
+              metadata: { reason: 'ORDER_CANCELED' },
+            },
+          });
+        }
+      }
+
+      return {
+        orderStatus: 'CANCELED',
+        canceled: true,
+        providerPaymentId,
+      };
+    });
   },
 };

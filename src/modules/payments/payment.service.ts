@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 
-import { Prisma, type Payment } from '@prisma/client';
+import {
+  Prisma,
+  type Order,
+  type Payment,
+  type PaymentEventSource,
+} from '@prisma/client';
 
 import {
   mapProviderStatus,
@@ -11,9 +16,11 @@ import { AppError } from '../../shared/errors/app-error';
 import { pageMeta, type PageMeta } from '../../shared/http/pagination';
 import { logger } from '../../shared/logger';
 import { paymentRepository, type PaymentWithEvents } from './payment.repository';
+import { assertTransition } from './payment-state-machine';
 import type {
   CreatePaymentInput,
   ListPaymentsQuery,
+  SimulationOutcome,
 } from './payment.schemas';
 
 export interface CreatePaymentResult {
@@ -26,6 +33,11 @@ export interface PaymentListResponse {
   meta: PageMeta;
 }
 
+export interface PaymentStateResult {
+  payment: PaymentWithEvents;
+  order: Order;
+}
+
 export interface PaymentService {
   createForOrder(
     orderId: string,
@@ -34,6 +46,8 @@ export interface PaymentService {
   ): Promise<CreatePaymentResult>;
   getById(id: string): Promise<PaymentWithEvents>;
   list(filters: ListPaymentsQuery): Promise<PaymentListResponse>;
+  sync(id: string): Promise<PaymentStateResult>;
+  simulate(id: string, outcome: SimulationOutcome): Promise<PaymentStateResult>;
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -58,6 +72,71 @@ export function createPaymentService(
         'Failed to cancel a duplicated provider payment',
       );
     }
+  }
+
+  async function findPaymentOrFail(id: string): Promise<PaymentWithEvents> {
+    const payment = await paymentRepository.findById(id);
+
+    if (!payment) {
+      throw new AppError(404, 'PAYMENT_NOT_FOUND', 'Pagamento não encontrado');
+    }
+
+    return payment;
+  }
+
+  async function findOrderOrFail(orderId: string): Promise<Order> {
+    const order = await paymentRepository.findOrderById(orderId);
+
+    if (!order) {
+      throw new AppError(404, 'ORDER_NOT_FOUND', 'Pedido não encontrado');
+    }
+
+    return order;
+  }
+
+  async function applyProviderState(
+    payment: PaymentWithEvents,
+    providerStatus: string,
+    source: PaymentEventSource,
+    extraMetadata: Record<string, Prisma.InputJsonValue | null> = {},
+  ): Promise<PaymentStateResult> {
+    const now = new Date();
+    const mappedStatus = mapProviderStatus(providerStatus);
+
+    if (mappedStatus === undefined || mappedStatus === payment.status) {
+      const updated = await paymentRepository.touchLastSyncedAt(
+        payment.id,
+        now,
+      );
+
+      return { payment: updated, order: await findOrderOrFail(payment.orderId) };
+    }
+
+    const order = await findOrderOrFail(payment.orderId);
+
+    if (order.status === 'CANCELED') {
+      throw new AppError(
+        409,
+        'ORDER_CANCELED',
+        'O pedido foi cancelado e não pode ser pago',
+      );
+    }
+
+    assertTransition(payment.status, mappedStatus);
+
+    const updated = await paymentRepository.updateStatusWithEvent({
+      paymentId: payment.id,
+      orderId: payment.orderId,
+      fromStatus: payment.status,
+      toStatus: mappedStatus,
+      source,
+      providerStatus,
+      lastSyncedAt: now,
+      markOrderPaid: mappedStatus === 'APPROVED',
+      metadata: { providerStatus, ...extraMetadata },
+    });
+
+    return { payment: updated, order: await findOrderOrFail(payment.orderId) };
   }
 
   return {
@@ -183,6 +262,66 @@ export function createPaymentService(
         data: items,
         meta: pageMeta(total, page, pageSize),
       };
+    },
+
+    async sync(id: string): Promise<PaymentStateResult> {
+      const payment = await findPaymentOrFail(id);
+
+      if (!payment.providerPaymentId) {
+        throw new AppError(
+          409,
+          'PAYMENT_NOT_SYNCABLE',
+          'O pagamento não possui referência no provedor',
+        );
+      }
+
+      const providerPayment = await gateway.getPayment(
+        payment.providerPaymentId,
+      );
+
+      return applyProviderState(payment, providerPayment.status, 'GATEWAY');
+    },
+
+    async simulate(
+      id: string,
+      outcome: SimulationOutcome,
+    ): Promise<PaymentStateResult> {
+      const payment = await findPaymentOrFail(id);
+
+      if (!payment.providerPaymentId) {
+        throw new AppError(
+          409,
+          'PAYMENT_NOT_SYNCABLE',
+          'O pagamento não possui referência no provedor',
+        );
+      }
+
+      const providerPaymentId = payment.providerPaymentId;
+      const action =
+        outcome === 'APPROVED'
+          ? gateway.approvePayment(providerPaymentId)
+          : outcome === 'DECLINED'
+            ? gateway.declinePayment(providerPaymentId)
+            : gateway.cancelPayment(providerPaymentId);
+
+      const actionResult = await action;
+
+      let confirmationStatus: string | null = null;
+
+      try {
+        const confirmation = await gateway.getPayment(providerPaymentId);
+        confirmationStatus = confirmation.status;
+      } catch (error) {
+        // The action already succeeded; confirmation is recorded best effort.
+        logger.warn(
+          { err: error, providerPaymentId },
+          'Failed to confirm a simulated payment status',
+        );
+      }
+
+      return applyProviderState(payment, actionResult.status, 'SIMULATION', {
+        confirmationStatus,
+      });
     },
   };
 }

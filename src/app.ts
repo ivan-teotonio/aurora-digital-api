@@ -4,6 +4,7 @@ import express, { type Express } from 'express';
 import pinoHttp from 'pino-http';
 
 import { env } from './config/env';
+import { registerSwagger } from './docs/swagger';
 import type { PaymentGateway } from './integrations/payment-gateway';
 import { createPaymentGateway } from './integrations/payment-gateway.factory';
 import { customerRoutes } from './modules/customers/customer.routes';
@@ -13,6 +14,7 @@ import { productRoutes } from './modules/products/product.routes';
 import { AppError } from './shared/errors/app-error';
 import { errorHandler } from './shared/errors/error-handler';
 import { logger } from './shared/logger';
+import { prisma } from './shared/prisma';
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -62,6 +64,19 @@ export function createApp(options: CreateAppOptions = {}): Express {
       uptime: process.uptime(),
     });
   });
+
+  app.get('/ready', async (_req, res) => {
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+
+      res.status(200).json({ status: 'ready', database: 'up' });
+    } catch (error) {
+      logger.error({ err: error }, 'Readiness check failed');
+      res.status(503).json({ status: 'not_ready', database: 'down' });
+    }
+  });
+
+  registerSwagger(app);
 
   app.use('/api/v1/products', productRoutes);
   app.use('/api/v1/customers', customerRoutes);

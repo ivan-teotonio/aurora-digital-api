@@ -1,0 +1,1369 @@
+openapi: 3.0.3
+info:
+  title: Aurora Digital API
+  version: 1.0.0
+  description: |
+    API de loja de produtos digitais com pedidos e pagamentos PIX.
+
+    ## Fluxo principal
+
+    1. Cadastre um produto (`POST /api/v1/products`).
+    2. Cadastre um cliente (`POST /api/v1/customers`).
+    3. Crie um pedido (`POST /api/v1/orders`). O servidor busca os produtos,
+       valida que estão ativos, calcula o total e grava o snapshot do preço.
+    4. Crie o pagamento PIX (`POST /api/v1/orders/{id}/payments`).
+       O cabeçalho `Idempotency-Key` evita duplicidade.
+    5. Consulte o provedor (`POST /api/v1/payments/{id}/sync`) ou, em staging,
+       simule o resultado (`POST /api/v1/payments/{id}/simulate`).
+    6. Quando o pagamento é aprovado, o pedido passa para `PAID`.
+
+    ## Segurança
+
+    Quando `API_KEY` está configurada, as rotas administrativas exigem o
+    cabeçalho `x-api-key`. Sem `API_KEY`, a API fica aberta para avaliação.
+    O token do gateway nunca é exposto pela API.
+
+    ## Simulação
+
+    O gateway de staging não persiste os pagamentos. A simulação chama a ação
+    do gateway (`approve`, `decline` ou `cancel`), usa o status retornado pela
+    ação e registra o evento com `source = SIMULATION`. A simulação exige
+    `ENABLE_SIMULATION=true`.
+  contact:
+    name: Aurora Digital
+servers:
+  - url: http://localhost:3000
+    description: Ambiente local
+tags:
+  - name: Health
+    description: Saúde e prontidão da aplicação.
+  - name: Products
+    description: Catálogo de produtos digitais.
+  - name: Customers
+    description: Cadastro de clientes.
+  - name: Orders
+    description: Pedidos e seus itens.
+  - name: Payments
+    description: Pagamentos PIX e histórico de eventos.
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Status da aplicação
+      description: Retorna `ok` quando o processo HTTP está no ar.
+      operationId: getHealth
+      responses:
+        '200':
+          description: Aplicação no ar
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              examples:
+                ok:
+                  value:
+                    status: ok
+                    uptime: 42.5
+  /ready:
+    get:
+      tags: [Health]
+      summary: Prontidão da aplicação
+      description: Verifica a conexão com o PostgreSQL antes de aceitar tráfego.
+      operationId: getReady
+      responses:
+        '200':
+          description: Aplicação pronta
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ready'
+              examples:
+                ready:
+                  value:
+                    status: ready
+                    database: up
+        '503':
+          description: Banco de dados indisponível
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ready'
+              examples:
+                notReady:
+                  value:
+                    status: not_ready
+                    database: down
+  /api/v1/products:
+    post:
+      tags: [Products]
+      summary: Cria um produto
+      description: Rota administrativa. Exige `x-api-key` quando `API_KEY` está configurada.
+      operationId: createProduct
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProduct'
+            examples:
+              ebook:
+                value:
+                  name: E-book de Node.js
+                  description: Guia prático de Node.js para iniciantes.
+                  priceInCents: 4990
+      responses:
+        '201':
+          description: Produto criado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+              examples:
+                created:
+                  value:
+                    id: 11111111-1111-4111-8111-111111111111
+                    name: E-book de Node.js
+                    description: Guia prático de Node.js para iniciantes.
+                    priceInCents: 4990
+                    active: true
+                    createdAt: '2026-12-03T12:00:00.000Z'
+                    updatedAt: '2026-12-03T12:00:00.000Z'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    get:
+      tags: [Products]
+      summary: Lista produtos
+      description: Rota pública com filtros e paginação.
+      operationId: listProducts
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: active
+          in: query
+          required: false
+          description: Filtra por produtos ativos ou inativos.
+          schema:
+            type: string
+            enum: ['true', 'false']
+        - name: search
+          in: query
+          required: false
+          description: Busca parcial pelo nome do produto.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 120
+      responses:
+        '200':
+          description: Lista paginada de produtos
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductList'
+              examples:
+                list:
+                  value:
+                    data:
+                      - id: 11111111-1111-4111-8111-111111111111
+                        name: E-book de Node.js
+                        description: Guia prático de Node.js para iniciantes.
+                        priceInCents: 4990
+                        active: true
+                        createdAt: '2026-12-03T12:00:00.000Z'
+                        updatedAt: '2026-12-03T12:00:00.000Z'
+                    meta:
+                      page: 1
+                      pageSize: 20
+                      total: 1
+                      totalPages: 1
+        '400':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/products/{id}:
+    get:
+      tags: [Products]
+      summary: Detalha um produto
+      operationId: getProduct
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Produto encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Products]
+      summary: Atualiza ou desativa um produto
+      description: |
+        Atualiza nome, descrição, preço ou `active`. Não existe `DELETE`;
+        a desativação é feita com `active: false`.
+      operationId: updateProduct
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProduct'
+            examples:
+              deactivate:
+                value:
+                  active: false
+              changePrice:
+                value:
+                  priceInCents: 5990
+      responses:
+        '200':
+          description: Produto atualizado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/customers:
+    post:
+      tags: [Customers]
+      summary: Cria um cliente
+      operationId: createCustomer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCustomer'
+            examples:
+              demo:
+                value:
+                  name: Cliente Demo
+                  email: cliente@aurora.dev
+      responses:
+        '201':
+          description: Cliente criado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+              examples:
+                created:
+                  value:
+                    id: 44444444-4444-4444-8444-444444444444
+                    name: Cliente Demo
+                    email: cliente@aurora.dev
+                    createdAt: '2026-12-03T12:00:00.000Z'
+                    updatedAt: '2026-12-03T12:00:00.000Z'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '409':
+          description: E-mail já cadastrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                conflict:
+                  value:
+                    error:
+                      code: CUSTOMER_EMAIL_CONFLICT
+                      message: E-mail já cadastrado
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+    get:
+      tags: [Customers]
+      summary: Lista clientes
+      operationId: listCustomers
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Lista paginada de clientes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerList'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/customers/{id}:
+    get:
+      tags: [Customers]
+      summary: Detalha um cliente
+      operationId: getCustomer
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Cliente encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/orders:
+    post:
+      tags: [Orders]
+      summary: Cria um pedido
+      description: |
+        O servidor busca os produtos, valida que estão ativos, calcula o total
+        e grava o snapshot de nome e preço de cada item.
+      operationId: createOrder
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateOrder'
+            examples:
+              twoItems:
+                value:
+                  customerId: 44444444-4444-4444-8444-444444444444
+                  items:
+                    - productId: 11111111-1111-4111-8111-111111111111
+                      quantity: 2
+      responses:
+        '201':
+          description: Pedido criado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderWithItems'
+              examples:
+                created:
+                  value:
+                    id: 8a7b6c5d-4e3f-4a2b-9c1d-0e9f8a7b6c5d
+                    customerId: 44444444-4444-4444-8444-444444444444
+                    status: PENDING_PAYMENT
+                    totalInCents: 9980
+                    createdAt: '2026-12-03T12:05:00.000Z'
+                    updatedAt: '2026-12-03T12:05:00.000Z'
+                    items:
+                      - id: 1f2e3d4c-5b6a-4c3d-8e9f-0a1b2c3d4e5f
+                        orderId: 8a7b6c5d-4e3f-4a2b-9c1d-0e9f8a7b6c5d
+                        productId: 11111111-1111-4111-8111-111111111111
+                        productName: E-book de Node.js
+                        unitPriceInCents: 4990
+                        quantity: 2
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '404':
+          description: Cliente ou produto não encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                customerNotFound:
+                  value:
+                    error:
+                      code: CUSTOMER_NOT_FOUND
+                      message: Cliente não encontrado
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+                productNotFound:
+                  value:
+                    error:
+                      code: PRODUCT_NOT_FOUND
+                      message: Produto não encontrado
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+        '422':
+          description: Produto inativo
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                inactive:
+                  value:
+                    error:
+                      code: PRODUCT_INACTIVE
+                      message: Produto inativo
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+    get:
+      tags: [Orders]
+      summary: Lista pedidos
+      operationId: listOrders
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/OrderStatus'
+        - name: customerId
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Lista paginada de pedidos
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderList'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/orders/{id}:
+    get:
+      tags: [Orders]
+      summary: Detalha um pedido
+      description: Retorna cliente, itens, pagamentos e histórico de eventos.
+      operationId: getOrder
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Pedido encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderWithDetails'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/orders/{id}/cancel:
+    post:
+      tags: [Orders]
+      summary: Cancela um pedido
+      description: |
+        Cancela um pedido `PENDING_PAYMENT`. Se houver pagamento pendente,
+        ele também é cancelado e recebe um evento com `source = API`.
+        A chamada ao gateway é feita após o commit e é best effort.
+      operationId: cancelOrder
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Pedido cancelado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderWithDetails'
+              examples:
+                canceled:
+                  value:
+                    id: 8a7b6c5d-4e3f-4a2b-9c1d-0e9f8a7b6c5d
+                    customerId: 44444444-4444-4444-8444-444444444444
+                    status: CANCELED
+                    totalInCents: 9980
+                    createdAt: '2026-12-03T12:05:00.000Z'
+                    updatedAt: '2026-12-03T12:10:00.000Z'
+                    customer:
+                      id: 44444444-4444-4444-8444-444444444444
+                      name: Cliente Demo
+                      email: cliente@aurora.dev
+                    items: []
+                    payments: []
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Pedido pago não pode ser cancelado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                notCancelable:
+                  value:
+                    error:
+                      code: ORDER_NOT_CANCELABLE
+                      message: Pedido pago não pode ser cancelado
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+                      details:
+                        status: PAID
+  /api/v1/orders/{id}/payments:
+    post:
+      tags: [Payments]
+      summary: Cria um pagamento PIX
+      description: |
+        Cria a tentativa de pagamento PIX para um pedido `PENDING_PAYMENT`.
+
+        - `Idempotency-Key` opcional (1 a 100 caracteres).
+        - A mesma chave retorna o pagamento existente com `200` e não chama o
+          gateway novamente.
+        - Um segundo pagamento pendente retorna `409`.
+      operationId: createOrderPayment
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePayment'
+            examples:
+              pix:
+                value:
+                  method: PIX
+      responses:
+        '201':
+          description: Pagamento criado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+              examples:
+                created:
+                  value:
+                    id: a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d
+                    orderId: 8a7b6c5d-4e3f-4a2b-9c1d-0e9f8a7b6c5d
+                    method: PIX
+                    status: PENDING
+                    amountInCents: 9980
+                    idempotencyKey: pedido-8a7b6c5d-pagamento-1
+                    provider: juntos-efaz
+                    providerPaymentId: payments_0123456789abcdef
+                    providerStatus: pending
+                    pixCode: SIMULATED_PIX_NOT_PAYABLE_payments_0123456789abcdef
+                    lastSyncedAt: null
+                    createdAt: '2026-12-03T12:06:00.000Z'
+                    updatedAt: '2026-12-03T12:06:00.000Z'
+        '200':
+          description: Replay idempotente do pagamento existente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '404':
+          description: Pedido não encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                orderNotFound:
+                  value:
+                    error:
+                      code: ORDER_NOT_FOUND
+                      message: Pedido não encontrado
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+        '409':
+          description: Pedido não pagável ou já existe pagamento pendente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                notPayable:
+                  value:
+                    error:
+                      code: ORDER_NOT_PAYABLE
+                      message: O pedido não está disponível para pagamento
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+                      details:
+                        status: PAID
+                alreadyPending:
+                  value:
+                    error:
+                      code: PAYMENT_ALREADY_PENDING
+                      message: Já existe um pagamento pendente para este pedido
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+                      details:
+                        paymentId: a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d
+        '502':
+          $ref: '#/components/responses/ProviderUnavailable'
+  /api/v1/payments:
+    get:
+      tags: [Payments]
+      summary: Lista pagamentos
+      operationId: listPayments
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/PaymentStatus'
+        - name: orderId
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Lista paginada de pagamentos
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentList'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/payments/{id}:
+    get:
+      tags: [Payments]
+      summary: Detalha um pagamento
+      description: Retorna o pagamento e seus eventos em ordem cronológica.
+      operationId: getPayment
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Pagamento encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentWithEvents'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/payments/{id}/sync:
+    post:
+      tags: [Payments]
+      summary: Sincroniza o pagamento com o provedor
+      description: |
+        Consulta o gateway e atualiza o status local quando há uma transição
+        válida. Se o status for desconhecido ou igual, apenas atualiza
+        `lastSyncedAt`. Se o pagamento for aprovado, o pedido passa para `PAID`
+        na mesma transação.
+      operationId: syncPayment
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Pagamento e pedido sincronizados
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentStateResponse'
+              examples:
+                approved:
+                  value:
+                    payment:
+                      id: a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d
+                      orderId: 8a7b6c5d-4e3f-4a2b-9c1d-0e9f8a7b6c5d
+                      method: PIX
+                      status: APPROVED
+                      amountInCents: 9980
+                      provider: juntos-efaz
+                      providerPaymentId: payments_0123456789abcdef
+                      providerStatus: approved
+                      pixCode: SIMULATED_PIX_NOT_PAYABLE_payments_0123456789abcdef
+                      lastSyncedAt: '2026-12-03T12:07:00.000Z'
+                      createdAt: '2026-12-03T12:06:00.000Z'
+                      updatedAt: '2026-12-03T12:07:00.000Z'
+                      events: []
+                    order:
+                      id: 8a7b6c5d-4e3f-4a2b-9c1d-0e9f8a7b6c5d
+                      customerId: 44444444-4444-4444-8444-444444444444
+                      status: PAID
+                      totalInCents: 9980
+                      createdAt: '2026-12-03T12:05:00.000Z'
+                      updatedAt: '2026-12-03T12:07:00.000Z'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Transição inválida, pedido cancelado ou pagamento sem referência no provedor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalidTransition:
+                  value:
+                    error:
+                      code: PAYMENT_INVALID_TRANSITION
+                      message: 'Transição de pagamento inválida: APPROVED para DECLINED'
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+                      details:
+                        from: APPROVED
+                        to: DECLINED
+                orderCanceled:
+                  value:
+                    error:
+                      code: ORDER_CANCELED
+                      message: O pedido foi cancelado e não pode ser pago
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+                notSyncable:
+                  value:
+                    error:
+                      code: PAYMENT_NOT_SYNCABLE
+                      message: O pagamento não possui referência no provedor
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+        '502':
+          $ref: '#/components/responses/ProviderUnavailable'
+  /api/v1/payments/{id}/simulate:
+    post:
+      tags: [Payments]
+      summary: Simula o resultado do pagamento
+      description: |
+        Apenas staging. Exige `ENABLE_SIMULATION=true` e, quando `API_KEY` está
+        configurada, o cabeçalho `x-api-key`. Chama a ação correspondente no
+        gateway e aplica o status retornado à transição local.
+      operationId: simulatePayment
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SimulatePaymentRequest'
+            examples:
+              approve:
+                value:
+                  outcome: APPROVED
+              decline:
+                value:
+                  outcome: DECLINED
+              cancel:
+                value:
+                  outcome: CANCELED
+      responses:
+        '200':
+          description: Resultado simulado e aplicado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentStateResponse'
+              examples:
+                approved:
+                  value:
+                    payment:
+                      id: a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d
+                      orderId: 8a7b6c5d-4e3f-4a2b-9c1d-0e9f8a7b6c5d
+                      method: PIX
+                      status: APPROVED
+                      amountInCents: 9980
+                      provider: juntos-efaz
+                      providerPaymentId: payments_0123456789abcdef
+                      providerStatus: approved
+                      pixCode: SIMULATED_PIX_NOT_PAYABLE_payments_0123456789abcdef
+                      lastSyncedAt: '2026-12-03T12:07:00.000Z'
+                      createdAt: '2026-12-03T12:06:00.000Z'
+                      updatedAt: '2026-12-03T12:07:00.000Z'
+                      events: []
+                    order:
+                      id: 8a7b6c5d-4e3f-4a2b-9c1d-0e9f8a7b6c5d
+                      customerId: 44444444-4444-4444-8444-444444444444
+                      status: PAID
+                      totalInCents: 9980
+                      createdAt: '2026-12-03T12:05:00.000Z'
+                      updatedAt: '2026-12-03T12:07:00.000Z'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SimulationDisabled'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Transição inválida ou pagamento sem referência no provedor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalidTransition:
+                  value:
+                    error:
+                      code: PAYMENT_INVALID_TRANSITION
+                      message: 'Transição de pagamento inválida: DECLINED para APPROVED'
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+                      details:
+                        from: DECLINED
+                        to: APPROVED
+        '502':
+          $ref: '#/components/responses/ProviderUnavailable'
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: |
+        Chave administrativa opcional. Obrigatória apenas quando `API_KEY`
+        está configurada no ambiente.
+  headers:
+    RequestId:
+      description: Identificador da requisição, também aceito no cabeçalho de entrada.
+      schema:
+        type: string
+        example: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+  parameters:
+    Page:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSize:
+      name: pageSize
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    IdPath:
+      name: id
+      in: path
+      required: true
+      description: Identificador UUID do recurso.
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Chave opcional para tornar a criação de pagamento idempotente.
+        Repetir a mesma chave retorna o pagamento já criado com `200`.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 100
+      example: pedido-8a7b6c5d-pagamento-1
+  responses:
+    ValidationError:
+      description: Dados inválidos
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            validation:
+              value:
+                error:
+                  code: VALIDATION_ERROR
+                  message: Dados inválidos
+                  requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+                  details:
+                    - field: items.0.quantity
+                      message: 'Too small: expected number to be >=1'
+    NotFound:
+      description: Recurso não encontrado
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            notFound:
+              value:
+                error:
+                  code: NOT_FOUND
+                  message: Recurso não encontrado
+                  requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+    Unauthorized:
+      description: API key inválida ou ausente
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            unauthorized:
+              value:
+                error:
+                  code: UNAUTHORIZED
+                  message: API key inválida ou ausente
+                  requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+    SimulationDisabled:
+      description: Simulação desabilitada
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            disabled:
+              value:
+                error:
+                  code: SIMULATION_DISABLED
+                  message: Simulação de pagamento desabilitada
+                  requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+    ProviderUnavailable:
+      description: Gateway de pagamento indisponível
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            timeout:
+              value:
+                error:
+                  code: PAYMENT_PROVIDER_UNAVAILABLE
+                  message: Tempo de resposta do gateway de pagamento esgotado
+                  requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+  schemas:
+    Health:
+      type: object
+      required: [status, uptime]
+      properties:
+        status:
+          type: string
+          example: ok
+        uptime:
+          type: number
+          description: Tempo de atividade do processo em segundos.
+          example: 42.5
+    Ready:
+      type: object
+      required: [status, database]
+      properties:
+        status:
+          type: string
+          enum: [ready, not_ready]
+          example: ready
+        database:
+          type: string
+          enum: [up, down]
+          example: up
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, requestId]
+          properties:
+            code:
+              type: string
+              description: Código estável do erro.
+              example: ORDER_NOT_FOUND
+            message:
+              type: string
+              example: Pedido não encontrado
+            requestId:
+              type: string
+              description: Identificador da requisição para correlação em logs.
+              example: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+            details:
+              nullable: true
+              description: Informações adicionais, dependentes do erro.
+    PageMeta:
+      type: object
+      required: [page, pageSize, total, totalPages]
+      properties:
+        page:
+          type: integer
+          minimum: 1
+          example: 1
+        pageSize:
+          type: integer
+          minimum: 1
+          example: 20
+        total:
+          type: integer
+          minimum: 0
+          example: 3
+        totalPages:
+          type: integer
+          minimum: 0
+          example: 1
+    OrderStatus:
+      type: string
+      enum: [PENDING_PAYMENT, PAID, CANCELED]
+    PaymentStatus:
+      type: string
+      enum: [PENDING, APPROVED, DECLINED, FAILED, CANCELED, REFUNDED]
+    PaymentMethod:
+      type: string
+      enum: [PIX]
+    PaymentEventSource:
+      type: string
+      enum: [API, GATEWAY, SIMULATION, WEBHOOK]
+    Product:
+      type: object
+      required:
+        - id
+        - name
+        - priceInCents
+        - active
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 2
+          maxLength: 120
+        description:
+          type: string
+          nullable: true
+          maxLength: 1000
+        priceInCents:
+          type: integer
+          minimum: 1
+          description: Preço em centavos.
+          example: 4990
+        active:
+          type: boolean
+          example: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    CreateProduct:
+      type: object
+      required: [name, priceInCents]
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 1000
+        priceInCents:
+          type: integer
+          minimum: 1
+    UpdateProduct:
+      type: object
+      minProperties: 1
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 120
+        description:
+          type: string
+          nullable: true
+          maxLength: 1000
+        priceInCents:
+          type: integer
+          minimum: 1
+        active:
+          type: boolean
+    ProductList:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Product'
+        meta:
+          $ref: '#/components/schemas/PageMeta'
+    Customer:
+      type: object
+      required: [id, name, email, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 2
+          maxLength: 120
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    CreateCustomer:
+      type: object
+      required: [name, email]
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 120
+        email:
+          type: string
+          format: email
+          maxLength: 254
+    CustomerList:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Customer'
+        meta:
+          $ref: '#/components/schemas/PageMeta'
+    OrderItem:
+      type: object
+      required:
+        - id
+        - orderId
+        - productId
+        - productName
+        - unitPriceInCents
+        - quantity
+      properties:
+        id:
+          type: string
+          format: uuid
+        orderId:
+          type: string
+          format: uuid
+        productId:
+          type: string
+          format: uuid
+        productName:
+          type: string
+          description: Snapshot do nome do produto no momento do pedido.
+          maxLength: 120
+        unitPriceInCents:
+          type: integer
+          minimum: 1
+          description: Snapshot do preço unitário em centavos.
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 99
+    Order:
+      type: object
+      required:
+        - id
+        - customerId
+        - status
+        - totalInCents
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        customerId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        totalInCents:
+          type: integer
+          minimum: 1
+          description: Total calculado no servidor, em centavos.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    OrderWithItems:
+      allOf:
+        - $ref: '#/components/schemas/Order'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items:
+                $ref: '#/components/schemas/OrderItem'
+    OrderWithDetails:
+      allOf:
+        - $ref: '#/components/schemas/Order'
+        - type: object
+          required: [customer, items, payments]
+          properties:
+            customer:
+              $ref: '#/components/schemas/Customer'
+            items:
+              type: array
+              items:
+                $ref: '#/components/schemas/OrderItem'
+            payments:
+              type: array
+              items:
+                $ref: '#/components/schemas/PaymentWithEvents'
+    OrderList:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+        meta:
+          $ref: '#/components/schemas/PageMeta'
+    CreateOrder:
+      type: object
+      required: [customerId, items]
+      properties:
+        customerId:
+          type: string
+          format: uuid
+        items:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items:
+            type: object
+            required: [productId, quantity]
+            properties:
+              productId:
+                type: string
+                format: uuid
+              quantity:
+                type: integer
+                minimum: 1
+                maximum: 99
+    CreatePayment:
+      type: object
+      properties:
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+      default:
+        method: PIX
+    Payment:
+      type: object
+      required:
+        - id
+        - orderId
+        - method
+        - status
+        - amountInCents
+        - provider
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        orderId:
+          type: string
+          format: uuid
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+        status:
+          $ref: '#/components/schemas/PaymentStatus'
+        amountInCents:
+          type: integer
+          minimum: 1
+        idempotencyKey:
+          type: string
+          nullable: true
+          maxLength: 100
+        provider:
+          type: string
+          description: Nome do provedor configurado, por exemplo `juntos-efaz` ou `fake`.
+          example: juntos-efaz
+        providerPaymentId:
+          type: string
+          nullable: true
+          maxLength: 120
+        providerStatus:
+          type: string
+          nullable: true
+          maxLength: 80
+          description: Status bruto retornado pelo provedor.
+        pixCode:
+          type: string
+          nullable: true
+          description: Código PIX retornado pelo gateway.
+        lastSyncedAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    PaymentEvent:
+      type: object
+      required: [id, paymentId, toStatus, source, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        paymentId:
+          type: string
+          format: uuid
+        fromStatus:
+          allOf:
+            - $ref: '#/components/schemas/PaymentStatus'
+          nullable: true
+          description: Nulo na criação do pagamento.
+        toStatus:
+          $ref: '#/components/schemas/PaymentStatus'
+        source:
+          $ref: '#/components/schemas/PaymentEventSource'
+        metadata:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: Dados não sensíveis, como o status bruto do provedor.
+        createdAt:
+          type: string
+          format: date-time
+    PaymentWithEvents:
+      allOf:
+        - $ref: '#/components/schemas/Payment'
+        - type: object
+          required: [events]
+          properties:
+            events:
+              type: array
+              items:
+                $ref: '#/components/schemas/PaymentEvent'
+    PaymentList:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Payment'
+        meta:
+          $ref: '#/components/schemas/PageMeta'
+    SimulatePaymentRequest:
+      type: object
+      required: [outcome]
+      properties:
+        outcome:
+          type: string
+          enum: [APPROVED, DECLINED, CANCELED]
+    PaymentStateResponse:
+      type: object
+      required: [payment, order]
+      properties:
+        payment:
+          $ref: '#/components/schemas/PaymentWithEvents'
+        order:
+          $ref: '#/components/schemas/Order'

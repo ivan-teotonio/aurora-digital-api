@@ -2,20 +2,25 @@ import { Router } from 'express';
 
 import type { PaymentGateway } from '../../integrations/payment-gateway';
 import { validate } from '../../shared/http/validate';
-import { createPaymentController } from './payment.controller';
+import {
+  createPaymentController,
+  type PaymentControllerOptions,
+} from './payment.controller';
 import {
   createPaymentSchema,
   listPaymentsQuerySchema,
   orderPaymentParamsSchema,
   paymentParamsSchema,
+  simulatePaymentSchema,
 } from './payment.schemas';
 
 export function createPaymentRoutes(
   gateway: PaymentGateway,
   providerName: string,
+  options: PaymentControllerOptions,
 ): Router {
   const routes = Router();
-  const controller = createPaymentController(gateway, providerName);
+  const controller = createPaymentController(gateway, providerName, options);
 
   routes.post(
     '/orders/:id/payments',
@@ -36,6 +41,18 @@ export function createPaymentRoutes(
     '/payments/:id',
     validate({ params: paymentParamsSchema }),
     controller.getById,
+  );
+
+  routes.post(
+    '/payments/:id/sync',
+    validate({ params: paymentParamsSchema }),
+    controller.sync,
+  );
+
+  routes.post(
+    '/payments/:id/simulate',
+    validate({ params: paymentParamsSchema, body: simulatePaymentSchema }),
+    controller.simulate,
   );
 
   return routes;

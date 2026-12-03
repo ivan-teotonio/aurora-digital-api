@@ -1,7 +1,9 @@
 import type { Order } from '@prisma/client';
 
+import type { PaymentGateway } from '../../integrations/payment-gateway';
 import { AppError } from '../../shared/errors/app-error';
 import { pageMeta, type PageMeta } from '../../shared/http/pagination';
+import { logger } from '../../shared/logger';
 import { calculateTotal } from '../../shared/money';
 import {
   orderRepository,
@@ -14,6 +16,13 @@ import type { CreateOrderInput, ListOrdersQuery } from './order.schemas';
 export interface OrderListResponse {
   data: Order[];
   meta: PageMeta;
+}
+
+export interface OrderService {
+  create(input: CreateOrderInput): Promise<OrderWithItems>;
+  getById(id: string): Promise<OrderWithDetails>;
+  list(filters: ListOrdersQuery): Promise<OrderListResponse>;
+  cancel(id: string): Promise<OrderWithDetails>;
 }
 
 interface GroupedItem {
@@ -49,94 +58,130 @@ async function findByIdOrFail(id: string): Promise<OrderWithDetails> {
   return order;
 }
 
-export const orderService = {
-  async create(input: CreateOrderInput): Promise<OrderWithItems> {
-    const customer = await orderRepository.findCustomerById(input.customerId);
+export function createOrderService(gateway: PaymentGateway): OrderService {
+  return {
+    async create(input: CreateOrderInput): Promise<OrderWithItems> {
+      const customer = await orderRepository.findCustomerById(
+        input.customerId,
+      );
 
-    if (!customer) {
-      throw new AppError(404, 'CUSTOMER_NOT_FOUND', 'Cliente não encontrado');
-    }
+      if (!customer) {
+        throw new AppError(404, 'CUSTOMER_NOT_FOUND', 'Cliente não encontrado');
+      }
 
-    const groupedItems = groupItems(input.items);
+      const groupedItems = groupItems(input.items);
 
-    if (
-      groupedItems.some(
-        (item) => item.quantity > MAX_QUANTITY_PER_PRODUCT,
-      )
-    ) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'Dados inválidos', [
-        {
-          field: 'items',
-          message: `A quantidade total por produto deve ser no máximo ${MAX_QUANTITY_PER_PRODUCT}`,
-        },
-      ]);
-    }
+      if (
+        groupedItems.some(
+          (item) => item.quantity > MAX_QUANTITY_PER_PRODUCT,
+        )
+      ) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Dados inválidos', [
+          {
+            field: 'items',
+            message: `A quantidade total por produto deve ser no máximo ${MAX_QUANTITY_PER_PRODUCT}`,
+          },
+        ]);
+      }
 
-    const products = await orderRepository.findProductsByIds(
-      groupedItems.map((item) => item.productId),
-    );
-    const productsById = new Map(
-      products.map((product) => [product.id, product]),
-    );
+      const products = await orderRepository.findProductsByIds(
+        groupedItems.map((item) => item.productId),
+      );
+      const productsById = new Map(
+        products.map((product) => [product.id, product]),
+      );
 
-    const hasMissingProduct = groupedItems.some(
-      (item) => !productsById.has(item.productId),
-    );
+      const hasMissingProduct = groupedItems.some(
+        (item) => !productsById.has(item.productId),
+      );
 
-    if (hasMissingProduct) {
-      throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Produto não encontrado');
-    }
-
-    const hasInactiveProduct = groupedItems.some(
-      (item) => productsById.get(item.productId)?.active === false,
-    );
-
-    if (hasInactiveProduct) {
-      throw new AppError(422, 'PRODUCT_INACTIVE', 'Produto inativo');
-    }
-
-    const items: OrderItemSnapshot[] = groupedItems.map((item) => {
-      const product = productsById.get(item.productId);
-
-      if (!product) {
-        // Defensive check: the existence validation above already covers this.
+      if (hasMissingProduct) {
         throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Produto não encontrado');
       }
 
+      const hasInactiveProduct = groupedItems.some(
+        (item) => productsById.get(item.productId)?.active === false,
+      );
+
+      if (hasInactiveProduct) {
+        throw new AppError(422, 'PRODUCT_INACTIVE', 'Produto inativo');
+      }
+
+      const items: OrderItemSnapshot[] = groupedItems.map((item) => {
+        const product = productsById.get(item.productId);
+
+        if (!product) {
+          // Defensive check: the existence validation above already covers this.
+          throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Produto não encontrado');
+        }
+
+        return {
+          productId: product.id,
+          productName: product.name,
+          unitPriceInCents: product.priceInCents,
+          quantity: item.quantity,
+        };
+      });
+
+      const totalInCents = calculateTotal(items);
+
+      return orderRepository.createWithItems({
+        customerId: customer.id,
+        totalInCents,
+        items,
+      });
+    },
+
+    getById(id: string): Promise<OrderWithDetails> {
+      return findByIdOrFail(id);
+    },
+
+    async list(filters: ListOrdersQuery): Promise<OrderListResponse> {
+      const { status, customerId, page, pageSize } = filters;
+
+      const { items, total } = await orderRepository.findMany({
+        status,
+        customerId,
+        page,
+        pageSize,
+      });
+
       return {
-        productId: product.id,
-        productName: product.name,
-        unitPriceInCents: product.priceInCents,
-        quantity: item.quantity,
+        data: items,
+        meta: pageMeta(total, page, pageSize),
       };
-    });
+    },
 
-    const totalInCents = calculateTotal(items);
+    async cancel(id: string): Promise<OrderWithDetails> {
+      const outcome = await orderRepository.cancelWithPendingPayment(id);
 
-    return orderRepository.createWithItems({
-      customerId: customer.id,
-      totalInCents,
-      items,
-    });
-  },
+      if (!outcome) {
+        throw new AppError(404, 'ORDER_NOT_FOUND', 'Pedido não encontrado');
+      }
 
-  getById(id: string): Promise<OrderWithDetails> {
-    return findByIdOrFail(id);
-  },
+      if (outcome.orderStatus === 'PAID') {
+        throw new AppError(
+          409,
+          'ORDER_NOT_CANCELABLE',
+          'Pedido pago não pode ser cancelado',
+          { status: outcome.orderStatus },
+        );
+      }
 
-  async list(filters: ListOrdersQuery): Promise<OrderListResponse> {
-    const { status, customerId, page, pageSize } = filters;
+      if (outcome.providerPaymentId) {
+        try {
+          await gateway.cancelPayment(outcome.providerPaymentId);
+        } catch (error) {
+          // The local cancellation is already committed; the gateway call is
+          // best effort and must never block the order cancellation.
+          logger.warn(
+            { err: error, providerPaymentId: outcome.providerPaymentId },
+            'Failed to cancel the payment on the gateway',
+          );
+        }
+      }
 
-    const { items, total } = await orderRepository.findMany({
-      status,
-      customerId,
-      page,
-      pageSize,
-    });
-
-    return {
-      data: items,
-      meta: pageMeta(total, page, pageSize),
-    };
-  },
-};
+      return findByIdOrFail(id);
+    },
+  };
+}

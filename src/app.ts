@@ -7,7 +7,7 @@ import { env } from './config/env';
 import type { PaymentGateway } from './integrations/payment-gateway';
 import { createPaymentGateway } from './integrations/payment-gateway.factory';
 import { customerRoutes } from './modules/customers/customer.routes';
-import { orderRoutes } from './modules/orders/order.routes';
+import { createOrderRoutes } from './modules/orders/order.routes';
 import { createPaymentRoutes } from './modules/payments/payment.routes';
 import { productRoutes } from './modules/products/product.routes';
 import { AppError } from './shared/errors/app-error';
@@ -19,12 +19,16 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 export interface CreateAppOptions {
   paymentGateway?: PaymentGateway;
   paymentProvider?: string;
+  enableSimulation?: boolean;
+  apiKey?: string;
 }
 
 export function createApp(options: CreateAppOptions = {}): Express {
   const app = express();
   const paymentGateway = options.paymentGateway ?? createPaymentGateway(env);
   const paymentProvider = options.paymentProvider ?? env.PAYMENT_PROVIDER;
+  const enableSimulation = options.enableSimulation ?? env.ENABLE_SIMULATION;
+  const apiKey = options.apiKey ?? env.API_KEY;
 
   app.disable('x-powered-by');
 
@@ -61,10 +65,13 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.use('/api/v1/products', productRoutes);
   app.use('/api/v1/customers', customerRoutes);
-  app.use('/api/v1/orders', orderRoutes);
+  app.use('/api/v1/orders', createOrderRoutes(paymentGateway));
   app.use(
     '/api/v1',
-    createPaymentRoutes(paymentGateway, paymentProvider),
+    createPaymentRoutes(paymentGateway, paymentProvider, {
+      enableSimulation,
+      apiKey,
+    }),
   );
 
   app.use((_req, _res, next) => {

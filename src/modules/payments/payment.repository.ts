@@ -9,6 +9,7 @@ import type {
 
 import { toSkip } from '../../shared/http/pagination';
 import { prisma } from '../../shared/prisma';
+import { AppError } from '../../shared/errors/app-error';
 
 const paymentEventsInclude = {
   events: { orderBy: { createdAt: 'asc' } },
@@ -33,11 +34,14 @@ export interface CreatePaymentData {
 
 export interface UpdatePaymentStatusData {
   paymentId: string;
+  orderId: string;
   fromStatus: PaymentStatus;
   toStatus: PaymentStatus;
   source: PaymentEventSource;
   metadata?: Prisma.InputJsonValue;
-  paymentData?: Prisma.PaymentUpdateInput;
+  providerStatus?: string;
+  lastSyncedAt?: Date;
+  markOrderPaid?: boolean;
 }
 
 export interface PaymentFilters {
@@ -138,19 +142,54 @@ export const paymentRepository = {
     });
   },
 
-  updateStatusWithEvent(data: UpdatePaymentStatusData): Promise<Payment> {
+  updateStatusWithEvent(
+    data: UpdatePaymentStatusData,
+  ): Promise<PaymentWithEvents> {
     return prisma.$transaction(async (tx) => {
-      const payment = await tx.payment.update({
+      await tx.payment.update({
         where: { id: data.paymentId },
         data: {
-          ...data.paymentData,
           status: data.toStatus,
+          ...(data.providerStatus !== undefined
+            ? { providerStatus: data.providerStatus }
+            : {}),
+          ...(data.lastSyncedAt !== undefined
+            ? { lastSyncedAt: data.lastSyncedAt }
+            : {}),
         },
       });
 
+      if (data.markOrderPaid) {
+        const updatedOrder = await tx.order.updateMany({
+          where: { id: data.orderId, status: 'PENDING_PAYMENT' },
+          data: { status: 'PAID' },
+        });
+
+        if (updatedOrder.count === 0) {
+          const currentOrder = await tx.order.findUnique({
+            where: { id: data.orderId },
+            select: { status: true },
+          });
+
+          if (currentOrder?.status === 'CANCELED') {
+            throw new AppError(
+              409,
+              'ORDER_CANCELED',
+              'O pedido foi cancelado e não pode ser pago',
+            );
+          }
+
+          throw new AppError(
+            409,
+            'ORDER_NOT_PAYABLE',
+            'O pedido não está disponível para pagamento',
+          );
+        }
+      }
+
       await tx.paymentEvent.create({
         data: {
-          paymentId: payment.id,
+          paymentId: data.paymentId,
           fromStatus: data.fromStatus,
           toStatus: data.toStatus,
           source: data.source,
@@ -158,7 +197,21 @@ export const paymentRepository = {
         },
       });
 
-      return payment;
+      return tx.payment.findUniqueOrThrow({
+        where: { id: data.paymentId },
+        include: paymentEventsInclude,
+      });
+    });
+  },
+
+  touchLastSyncedAt(
+    paymentId: string,
+    lastSyncedAt: Date,
+  ): Promise<PaymentWithEvents> {
+    return prisma.payment.update({
+      where: { id: paymentId },
+      data: { lastSyncedAt },
+      include: paymentEventsInclude,
     });
   },
 };

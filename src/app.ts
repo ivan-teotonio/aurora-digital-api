@@ -4,6 +4,7 @@ import express, { type Express } from 'express';
 import pinoHttp from 'pino-http';
 
 import { customerRoutes } from './modules/customers/customer.routes';
+import { orderRoutes } from './modules/orders/order.routes';
 import { productRoutes } from './modules/products/product.routes';
 import { AppError } from './shared/errors/app-error';
 import { errorHandler } from './shared/errors/error-handler';
@@ -49,6 +50,7 @@ export function createApp(): Express {
 
   app.use('/api/v1/products', productRoutes);
   app.use('/api/v1/customers', customerRoutes);
+  app.use('/api/v1/orders', orderRoutes);
 
   app.use((_req, _res, next) => {
     next(new AppError(404, 'NOT_FOUND', 'Rota não encontrada'));

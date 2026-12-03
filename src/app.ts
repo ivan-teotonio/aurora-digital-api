@@ -3,8 +3,12 @@ import { randomUUID } from 'node:crypto';
 import express, { type Express } from 'express';
 import pinoHttp from 'pino-http';
 
+import { env } from './config/env';
+import type { PaymentGateway } from './integrations/payment-gateway';
+import { createPaymentGateway } from './integrations/payment-gateway.factory';
 import { customerRoutes } from './modules/customers/customer.routes';
 import { orderRoutes } from './modules/orders/order.routes';
+import { createPaymentRoutes } from './modules/payments/payment.routes';
 import { productRoutes } from './modules/products/product.routes';
 import { AppError } from './shared/errors/app-error';
 import { errorHandler } from './shared/errors/error-handler';
@@ -12,8 +16,15 @@ import { logger } from './shared/logger';
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
-export function createApp(): Express {
+export interface CreateAppOptions {
+  paymentGateway?: PaymentGateway;
+  paymentProvider?: string;
+}
+
+export function createApp(options: CreateAppOptions = {}): Express {
   const app = express();
+  const paymentGateway = options.paymentGateway ?? createPaymentGateway(env);
+  const paymentProvider = options.paymentProvider ?? env.PAYMENT_PROVIDER;
 
   app.disable('x-powered-by');
 
@@ -51,6 +62,10 @@ export function createApp(): Express {
   app.use('/api/v1/products', productRoutes);
   app.use('/api/v1/customers', customerRoutes);
   app.use('/api/v1/orders', orderRoutes);
+  app.use(
+    '/api/v1',
+    createPaymentRoutes(paymentGateway, paymentProvider),
+  );
 
   app.use((_req, _res, next) => {
     next(new AppError(404, 'NOT_FOUND', 'Rota não encontrada'));

@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import express, { type Express } from 'express';
 import pinoHttp from 'pino-http';
 
+import { AppError } from './shared/errors/app-error';
+import { errorHandler } from './shared/errors/error-handler';
 import { logger } from './shared/logger';
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -42,6 +44,12 @@ export function createApp(): Express {
       uptime: process.uptime(),
     });
   });
+
+  app.use((_req, _res, next) => {
+    next(new AppError(404, 'NOT_FOUND', 'Rota não encontrada'));
+  });
+
+  app.use(errorHandler);
 
   return app;
 }

@@ -29,3 +29,12 @@ describe('GET /health', () => {
     );
   });
 });
+
+describe('GET /ready', () => {
+  it('reports the database as up', async () => {
+    const response = await request(createApp()).get('/ready');
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ status: 'ready', database: 'up' });
+  });
+});

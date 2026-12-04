@@ -1,146 +1,41 @@
 import { randomUUID } from 'node:crypto';
 
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { createApp } from '../../src/app';
-import { FakePaymentGateway } from '../../src/integrations/fake-payment.gateway';
-import {
-  PaymentProviderError,
-  type CreatePaymentInput,
-  type ProviderPayment,
-} from '../../src/integrations/payment-gateway';
 import { prisma } from '../../src/shared/prisma';
-import { disconnectDatabase } from '../helpers/db';
+import { ControllableGateway } from '../helpers/controllable-gateway';
+import {
+  createPayment,
+  resetTestPayments,
+  SEEDED_PAYMENT_IDS,
+} from '../helpers/payments';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const TEST_PREFIX = 'Task 08 Product';
-const TEST_DOMAIN = '@task08.test';
 
-class RecordingGateway extends FakePaymentGateway {
-  createCalls = 0;
-  failNextCreate = false;
-
-  override async createPayment(input: CreatePaymentInput): Promise<ProviderPayment> {
-    this.createCalls += 1;
-
-    if (this.failNextCreate) {
-      throw new PaymentProviderError(
-        'PAYMENT_PROVIDER_UNAVAILABLE',
-        502,
-        'Tempo de resposta do gateway de pagamento esgotado',
-      );
-    }
-
-    return super.createPayment(input);
-  }
-}
-
-const gateway = new RecordingGateway();
+const gateway = new ControllableGateway();
 const app = createApp({ paymentGateway: gateway });
 
-interface CreatedOrder {
-  id: string;
-  customerId: string;
-  totalInCents: number;
-}
-
-async function createCustomer(): Promise<{ id: string }> {
-  const response = await request(app)
-    .post('/api/v1/customers')
-    .send({
-      name: 'Cliente Task 08',
-      email: `task08-${randomUUID()}${TEST_DOMAIN}`,
-    });
-
-  expect(response.status).toBe(201);
-  return response.body as { id: string };
-}
-
-async function createProduct(priceInCents: number): Promise<{ id: string }> {
-  const response = await request(app)
-    .post('/api/v1/products')
-    .send({
-      name: `${TEST_PREFIX} ${randomUUID()}`,
-      description: 'Produto criado pela suíte de pagamentos.',
-      priceInCents,
-    });
-
-  expect(response.status).toBe(201);
-  return response.body as { id: string };
-}
-
-async function createPendingOrder(priceInCents = 4990): Promise<CreatedOrder> {
-  const customer = await createCustomer();
-  const product = await createProduct(priceInCents);
-
-  const response = await request(app)
-    .post('/api/v1/orders')
-    .send({
-      customerId: customer.id,
-      items: [{ productId: product.id, quantity: 2 }],
-    });
-
-  expect(response.status).toBe(201);
-
-  return response.body as CreatedOrder;
-}
-
-async function deleteTestData(): Promise<void> {
-  const [customers, products] = await Promise.all([
-    prisma.customer.findMany({
-      where: { email: { endsWith: TEST_DOMAIN } },
-      select: { id: true },
-    }),
-    prisma.product.findMany({
-      where: { name: { startsWith: TEST_PREFIX } },
-      select: { id: true },
-    }),
-  ]);
-
-  const customerIds = customers.map((customer) => customer.id);
-  const productIds = products.map((product) => product.id);
-
-  const orders = await prisma.order.findMany({
-    where: {
-      OR: [
-        { customerId: { in: customerIds } },
-        { items: { some: { productId: { in: productIds } } } },
-      ],
-    },
-    select: { id: true },
-  });
-  const orderIds = orders.map((order) => order.id);
-
-  await prisma.payment.deleteMany({ where: { orderId: { in: orderIds } } });
-  await prisma.order.deleteMany({ where: { id: { in: orderIds } } });
-  await prisma.product.deleteMany({ where: { id: { in: productIds } } });
-  await prisma.customer.deleteMany({ where: { id: { in: customerIds } } });
-}
-
 describe('payments', () => {
-  beforeAll(deleteTestData);
+  beforeEach(resetTestPayments);
+  afterEach(resetTestPayments);
 
-  afterAll(async () => {
-    await deleteTestData();
-    await disconnectDatabase();
-  });
-
-  describe('POST /api/v1/orders/:id/payments', () => {
+  describe('POST /api/v1/payments', () => {
     it('creates a PIX payment and an initial event', async () => {
-      const order = await createPendingOrder(4990);
-
-      const response = await request(app)
-        .post(`/api/v1/orders/${order.id}/payments`)
-        .send({ method: 'PIX' });
+      const response = await request(app).post('/api/v1/payments').send({
+        amountInCents: 4990,
+        description: 'E-book de Node.js',
+      });
 
       expect(response.status).toBe(201);
       expect(response.body).toMatchObject({
-        orderId: order.id,
+        amountInCents: 4990,
+        currency: 'BRL',
+        description: 'E-book de Node.js',
         method: 'PIX',
         status: 'PENDING',
-        amountInCents: order.totalInCents,
         provider: 'fake',
       });
       expect(response.body.id).toMatch(UUID_PATTERN);
@@ -161,49 +56,30 @@ describe('payments', () => {
       });
     });
 
-    it('defaults the method to PIX when the body is omitted', async () => {
-      const order = await createPendingOrder();
-
-      const response = await request(app).post(
-        `/api/v1/orders/${order.id}/payments`,
-      );
+    it('defaults the method to PIX and generates a description', async () => {
+      const response = await request(app)
+        .post('/api/v1/payments')
+        .send({ amountInCents: 1000 });
 
       expect(response.status).toBe(201);
       expect(response.body.method).toBe('PIX');
-    });
-
-    it('rejects a second payment while one is pending', async () => {
-      const order = await createPendingOrder();
-
-      const first = await request(app)
-        .post(`/api/v1/orders/${order.id}/payments`)
-        .send({ method: 'PIX' });
-
-      expect(first.status).toBe(201);
-
-      const second = await request(app)
-        .post(`/api/v1/orders/${order.id}/payments`)
-        .send({ method: 'PIX' });
-
-      expect(second.status).toBe(409);
-      expect(second.body.error.code).toBe('PAYMENT_ALREADY_PENDING');
-      expect(second.body.error.details.paymentId).toBe(first.body.id);
+      expect(typeof response.body.description).toBe('string');
+      expect(response.body.description.length).toBeGreaterThan(0);
     });
 
     it('replays the payment for a repeated Idempotency-Key without calling the gateway', async () => {
-      const order = await createPendingOrder();
       const key = `sequential-${randomUUID()}`;
       const callsBefore = gateway.createCalls;
 
       const first = await request(app)
-        .post(`/api/v1/orders/${order.id}/payments`)
+        .post('/api/v1/payments')
         .set('Idempotency-Key', key)
-        .send({ method: 'PIX' });
+        .send({ amountInCents: 4990, description: 'Idempotente' });
 
       const second = await request(app)
-        .post(`/api/v1/orders/${order.id}/payments`)
+        .post('/api/v1/payments')
         .set('Idempotency-Key', key)
-        .send({ method: 'PIX' });
+        .send({ amountInCents: 4990, description: 'Idempotente' });
 
       expect(first.status).toBe(201);
       expect(second.status).toBe(200);
@@ -211,25 +87,49 @@ describe('payments', () => {
       expect(gateway.createCalls - callsBefore).toBe(1);
 
       const count = await prisma.payment.count({
-        where: { orderId: order.id, idempotencyKey: key },
+        where: { idempotencyKey: key },
+      });
+
+      expect(count).toBe(1);
+    });
+
+    it('rejects the same Idempotency-Key with a different amount', async () => {
+      const key = `conflict-${randomUUID()}`;
+
+      const first = await request(app)
+        .post('/api/v1/payments')
+        .set('Idempotency-Key', key)
+        .send({ amountInCents: 1000 });
+
+      const second = await request(app)
+        .post('/api/v1/payments')
+        .set('Idempotency-Key', key)
+        .send({ amountInCents: 2000 });
+
+      expect(first.status).toBe(201);
+      expect(second.status).toBe(409);
+      expect(second.body.error.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      expect(second.body.error.details.idempotencyKey).toBe(key);
+
+      const count = await prisma.payment.count({
+        where: { idempotencyKey: key },
       });
 
       expect(count).toBe(1);
     });
 
     it('keeps a single payment for concurrent requests with the same Idempotency-Key', async () => {
-      const order = await createPendingOrder();
       const key = `concurrent-${randomUUID()}`;
 
       const responses = await Promise.all([
         request(app)
-          .post(`/api/v1/orders/${order.id}/payments`)
+          .post('/api/v1/payments')
           .set('Idempotency-Key', key)
-          .send({ method: 'PIX' }),
+          .send({ amountInCents: 4990 }),
         request(app)
-          .post(`/api/v1/orders/${order.id}/payments`)
+          .post('/api/v1/payments')
           .set('Idempotency-Key', key)
-          .send({ method: 'PIX' }),
+          .send({ amountInCents: 4990 }),
       ]);
 
       expect(responses.map((response) => response.status).sort()).toEqual([
@@ -238,49 +138,19 @@ describe('payments', () => {
       expect(responses[0].body.id).toBe(responses[1].body.id);
 
       const count = await prisma.payment.count({
-        where: { orderId: order.id, idempotencyKey: key },
+        where: { idempotencyKey: key },
       });
 
       expect(count).toBe(1);
     });
 
-    it('returns ORDER_NOT_FOUND for an unknown order', async () => {
-      const response = await request(app)
-        .post(`/api/v1/orders/${randomUUID()}/payments`)
-        .send({ method: 'PIX' });
-
-      expect(response.status).toBe(404);
-      expect(response.body.error.code).toBe('ORDER_NOT_FOUND');
-    });
-
-    it.each(['PAID', 'CANCELED'] as const)(
-      'returns ORDER_NOT_PAYABLE for a %s order',
-      async (status) => {
-        const order = await createPendingOrder();
-
-        await prisma.order.update({
-          where: { id: order.id },
-          data: { status },
-        });
-
-        const response = await request(app)
-          .post(`/api/v1/orders/${order.id}/payments`)
-          .send({ method: 'PIX' });
-
-        expect(response.status).toBe(409);
-        expect(response.body.error.code).toBe('ORDER_NOT_PAYABLE');
-      },
-    );
-
     it('maps a gateway timeout to 502 and persists nothing', async () => {
-      const order = await createPendingOrder();
-
       gateway.failNextCreate = true;
 
       try {
         const response = await request(app)
-          .post(`/api/v1/orders/${order.id}/payments`)
-          .send({ method: 'PIX' });
+          .post('/api/v1/payments')
+          .send({ amountInCents: 4990 });
 
         expect(response.status).toBe(502);
         expect(response.body.error.code).toBe(
@@ -291,39 +161,36 @@ describe('payments', () => {
       }
 
       const count = await prisma.payment.count({
-        where: { orderId: order.id },
+        where: { id: { notIn: [...SEEDED_PAYMENT_IDS] } },
       });
 
       expect(count).toBe(0);
     });
 
-    it('rejects a non-UUID order id', async () => {
+    it.each([
+      ['a missing amount', { description: 'Sem valor' }],
+      ['a zero amount', { amountInCents: 0 }],
+      ['a fractional amount', { amountInCents: 10.5 }],
+      ['a negative amount', { amountInCents: -100 }],
+      ['an unsupported method', { amountInCents: 1000, method: 'BOLETO' }],
+      [
+        'a description above 200 characters',
+        { amountInCents: 1000, description: 'x'.repeat(201) },
+      ],
+    ])('rejects %s', async (_label, body) => {
       const response = await request(app)
-        .post('/api/v1/orders/not-a-uuid/payments')
-        .send({ method: 'PIX' });
-
-      expect(response.status).toBe(400);
-      expect(response.body.error.code).toBe('VALIDATION_ERROR');
-    });
-
-    it('rejects an unsupported method', async () => {
-      const order = await createPendingOrder();
-
-      const response = await request(app)
-        .post(`/api/v1/orders/${order.id}/payments`)
-        .send({ method: 'BOLETO' });
+        .post('/api/v1/payments')
+        .send(body);
 
       expect(response.status).toBe(400);
       expect(response.body.error.code).toBe('VALIDATION_ERROR');
     });
 
     it('rejects an Idempotency-Key longer than 100 characters', async () => {
-      const order = await createPendingOrder();
-
       const response = await request(app)
-        .post(`/api/v1/orders/${order.id}/payments`)
+        .post('/api/v1/payments')
         .set('Idempotency-Key', 'x'.repeat(101))
-        .send({ method: 'PIX' });
+        .send({ amountInCents: 1000 });
 
       expect(response.status).toBe(400);
       expect(response.body.error.code).toBe('VALIDATION_ERROR');
@@ -331,6 +198,18 @@ describe('payments', () => {
   });
 
   describe('GET /api/v1/payments/:id', () => {
+    it('returns an existing payment', async () => {
+      const created = await createPayment(app);
+
+      const response = await request(app).get(
+        `/api/v1/payments/${created.id}`,
+      );
+
+      expect(response.status).toBe(200);
+      expect(response.body.id).toBe(created.id);
+      expect(response.body.events).toHaveLength(1);
+    });
+
     it('returns PAYMENT_NOT_FOUND for an unknown id', async () => {
       const response = await request(app).get(
         `/api/v1/payments/${randomUUID()}`,
@@ -349,37 +228,40 @@ describe('payments', () => {
   });
 
   describe('GET /api/v1/payments', () => {
-    it('filters by status and orderId with pagination', async () => {
-      const firstOrder = await createPendingOrder();
-      const secondOrder = await createPendingOrder();
+    it('lists payments with pagination metadata', async () => {
+      const response = await request(app).get('/api/v1/payments');
 
-      const firstPayment = await request(app)
-        .post(`/api/v1/orders/${firstOrder.id}/payments`)
-        .send({ method: 'PIX' });
-      await request(app)
-        .post(`/api/v1/orders/${secondOrder.id}/payments`)
-        .send({ method: 'PIX' });
+      expect(response.status).toBe(200);
+      expect(Array.isArray(response.body.data)).toBe(true);
+      expect(response.body.data.length).toBeGreaterThanOrEqual(2);
+      expect(response.body.meta).toMatchObject({
+        page: 1,
+        pageSize: 20,
+      });
+    });
 
-      expect(firstPayment.status).toBe(201);
+    it('filters by status', async () => {
+      const created = await createPayment(app, { amountInCents: 1234 });
 
       const response = await request(app)
         .get('/api/v1/payments')
-        .query({
-          orderId: firstOrder.id,
-          status: 'PENDING',
-          pageSize: 100,
-        });
+        .query({ status: 'PENDING', pageSize: 100 });
 
       expect(response.status).toBe(200);
-      expect(response.body.meta.total).toBe(1);
-      expect(response.body.data[0].id).toBe(firstPayment.body.id);
+      expect(response.body.data.some((item: { id: string }) => item.id === created.id)).toBe(
+        true,
+      );
 
-      const byStatus = await request(app)
+      const approved = await request(app)
         .get('/api/v1/payments')
         .query({ status: 'APPROVED', pageSize: 100 });
 
-      expect(byStatus.status).toBe(200);
-      expect(byStatus.body.data).toEqual([]);
+      expect(approved.status).toBe(200);
+      expect(
+        approved.body.data.every(
+          (item: { status: string }) => item.status === 'APPROVED',
+        ),
+      ).toBe(true);
     });
 
     it('rejects invalid filters', async () => {
@@ -390,12 +272,12 @@ describe('payments', () => {
       expect(invalidStatus.status).toBe(400);
       expect(invalidStatus.body.error.code).toBe('VALIDATION_ERROR');
 
-      const invalidOrder = await request(app)
+      const invalidPage = await request(app)
         .get('/api/v1/payments')
-        .query({ orderId: 'not-a-uuid' });
+        .query({ page: 0 });
 
-      expect(invalidOrder.status).toBe(400);
-      expect(invalidOrder.body.error.code).toBe('VALIDATION_ERROR');
+      expect(invalidPage.status).toBe(400);
+      expect(invalidPage.body.error.code).toBe('VALIDATION_ERROR');
     });
   });
 });

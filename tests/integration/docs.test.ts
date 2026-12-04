@@ -10,9 +10,7 @@ describe('openapi', () => {
 
     expect(response.status).toBe(200);
     expect(response.body.openapi).toMatch(/^3\./);
-    expect(
-      response.body.paths['/api/v1/orders/{id}/payments'],
-    ).toBeDefined();
+    expect(response.body.paths['/api/v1/payments']).toBeDefined();
     await expect(SwaggerParser.validate(response.body)).resolves.toBeDefined();
   });
 
@@ -23,18 +21,12 @@ describe('openapi', () => {
     for (const path of [
       '/health',
       '/ready',
-      '/api/v1/products',
-      '/api/v1/products/{id}',
-      '/api/v1/customers',
-      '/api/v1/customers/{id}',
-      '/api/v1/orders',
-      '/api/v1/orders/{id}',
-      '/api/v1/orders/{id}/cancel',
-      '/api/v1/orders/{id}/payments',
       '/api/v1/payments',
       '/api/v1/payments/{id}',
       '/api/v1/payments/{id}/sync',
       '/api/v1/payments/{id}/simulate',
+      '/api/v1/payments/{id}/cancel',
+      '/api/v1/webhooks/juntos-sefaz',
     ]) {
       expect(paths[path], `missing path ${path}`).toBeDefined();
     }

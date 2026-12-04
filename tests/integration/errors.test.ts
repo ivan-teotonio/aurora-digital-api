@@ -62,7 +62,7 @@ describe('error handling', () => {
 
   it('returns INVALID_JSON for a malformed JSON body', async () => {
     const response = await request(createApp())
-      .post('/api/v1/products')
+      .post('/api/v1/payments')
       .set('Content-Type', 'application/json')
       .send('{');
 

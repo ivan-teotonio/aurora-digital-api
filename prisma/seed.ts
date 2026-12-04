@@ -1,59 +1,63 @@
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient, type PaymentStatus } from '@prisma/client';
 
 const prisma = new PrismaClient();
 
-const PRODUCTS = [
+interface DemoPayment {
+  id: string;
+  amountInCents: number;
+  description: string;
+  status: PaymentStatus;
+}
+
+// Fixed ids make the seed predictable for manual tests (Insomnia, cURL, Swagger).
+const DEMO_PAYMENTS: readonly DemoPayment[] = [
   {
     id: '11111111-1111-4111-8111-111111111111',
-    name: 'E-book de Node.js',
-    description: 'Guia prático de Node.js para iniciantes.',
-    priceInCents: 4990,
+    amountInCents: 4990,
+    description: 'E-book de Node.js',
+    status: 'APPROVED',
   },
   {
     id: '22222222-2222-4222-8222-222222222222',
-    name: 'Template de API',
-    description: 'Modelo de API REST com TypeScript e testes.',
-    priceInCents: 4990,
-  },
-  {
-    id: '33333333-3333-4333-8333-333333333333',
-    name: 'Curso de TypeScript',
-    description: 'Introdução aos tipos do TypeScript.',
-    priceInCents: 9990,
+    amountInCents: 9990,
+    description: 'Curso de TypeScript',
+    status: 'DECLINED',
   },
 ] as const;
 
-const DEMO_CUSTOMER = {
-  id: '44444444-4444-4444-8444-444444444444',
-  name: 'Cliente Demo',
-  email: 'cliente@aurora.dev',
-} as const;
+async function upsertDemoPayment(demo: DemoPayment): Promise<void> {
+  const existing = await prisma.payment.findUnique({ where: { id: demo.id } });
 
-async function main(): Promise<void> {
-  for (const product of PRODUCTS) {
-    await prisma.product.upsert({
-      where: { id: product.id },
-      create: { ...product, active: true },
-      update: {
-        name: product.name,
-        description: product.description,
-        priceInCents: product.priceInCents,
-        active: true,
-      },
-    });
+  if (existing) {
+    return;
   }
 
-  await prisma.customer.upsert({
-    where: { id: DEMO_CUSTOMER.id },
-    create: DEMO_CUSTOMER,
-    update: {
-      name: DEMO_CUSTOMER.name,
-      email: DEMO_CUSTOMER.email,
+  await prisma.payment.create({
+    data: {
+      id: demo.id,
+      amountInCents: demo.amountInCents,
+      description: demo.description,
+      status: demo.status,
+      providerStatus: demo.status.toLowerCase(),
+      events: {
+        create: {
+          fromStatus: null,
+          toStatus: demo.status,
+          source: 'API',
+          metadata: { seeded: true },
+        },
+      },
     },
   });
+}
+
+async function main(): Promise<void> {
+  for (const payment of DEMO_PAYMENTS) {
+    await upsertDemoPayment(payment);
+  }
 
   console.log(
-    `Seed concluído: ${PRODUCTS.length} produtos e 1 cliente demo.`,
+    `Seed concluído: ${DEMO_PAYMENTS.length} pagamentos de demonstração.`,
   );
 }
 

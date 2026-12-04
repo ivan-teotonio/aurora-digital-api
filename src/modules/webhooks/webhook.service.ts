@@ -50,7 +50,7 @@ export function createWebhookService(
       }
 
       try {
-        const result =
+        const payment =
           await paymentService.applyProviderStatusByProviderPaymentId(
             payload.providerPaymentId,
             payload.status,
@@ -59,13 +59,13 @@ export function createWebhookService(
 
         await prisma.webhookEvent.update({
           where: { id: eventId },
-          data: { paymentId: result.payment.id },
+          data: { paymentId: payment.id },
         });
 
         return {
           received: true,
           duplicate: false,
-          paymentId: result.payment.id,
+          paymentId: payment.id,
         };
       } catch (error) {
         // The event was not applied. Remove the marker so a later retry with

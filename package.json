@@ -2,7 +2,7 @@
   "name": "aurora-digital-api",
   "version": "0.1.0",
   "private": true,
-  "description": "API de loja de produtos digitais com pedidos e pagamentos PIX.",
+  "description": "API de pagamentos PIX com integração ao gateway Juntos Se Faz.",
   "license": "UNLICENSED",
   "engines": {
     "node": ">=22"

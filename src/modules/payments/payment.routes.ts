@@ -10,7 +10,6 @@ import {
 import {
   createPaymentSchema,
   listPaymentsQuerySchema,
-  orderPaymentParamsSchema,
   paymentParamsSchema,
   simulatePaymentSchema,
 } from './payment.schemas';
@@ -31,11 +30,8 @@ export function createPaymentRoutes(
   const adminGuard = apiKeyGuard(options.apiKey);
 
   routes.post(
-    '/orders/:id/payments',
-    validate({
-      params: orderPaymentParamsSchema,
-      body: createPaymentSchema,
-    }),
+    '/payments',
+    validate({ body: createPaymentSchema }),
     controller.create,
   );
 
@@ -62,6 +58,13 @@ export function createPaymentRoutes(
     adminGuard,
     validate({ params: paymentParamsSchema, body: simulatePaymentSchema }),
     controller.simulate,
+  );
+
+  routes.post(
+    '/payments/:id/cancel',
+    adminGuard,
+    validate({ params: paymentParamsSchema }),
+    controller.cancel,
   );
 
   return routes;

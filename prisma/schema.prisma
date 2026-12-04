@@ -7,12 +7,6 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-enum OrderStatus {
-  PENDING_PAYMENT
-  PAID
-  CANCELED
-}
-
 enum PaymentMethod {
   PIX
 }
@@ -33,72 +27,14 @@ enum PaymentEventSource {
   WEBHOOK
 }
 
-model Customer {
-  id        String   @id @default(uuid()) @db.Uuid
-  name      String   @db.VarChar(120)
-  email     String   @unique @db.VarChar(254)
-  createdAt DateTime @default(now()) @db.Timestamptz(3)
-  updatedAt DateTime @updatedAt @db.Timestamptz(3)
-
-  orders Order[]
-
-  @@map("Customer")
-}
-
-model Product {
-  id           String   @id @default(uuid()) @db.Uuid
-  name         String   @db.VarChar(120)
-  description  String?  @db.VarChar(1000)
-  priceInCents Int
-  active       Boolean  @default(true)
-  createdAt    DateTime @default(now()) @db.Timestamptz(3)
-  updatedAt    DateTime @updatedAt @db.Timestamptz(3)
-
-  orderItems OrderItem[]
-
-  @@map("Product")
-}
-
-model Order {
-  id           String      @id @default(uuid()) @db.Uuid
-  customerId   String      @db.Uuid
-  status       OrderStatus @default(PENDING_PAYMENT)
-  totalInCents Int
-  createdAt    DateTime    @default(now()) @db.Timestamptz(3)
-  updatedAt    DateTime    @updatedAt @db.Timestamptz(3)
-
-  customer Customer     @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  items    OrderItem[]
-  payments Payment[]
-
-  @@index([customerId])
-  @@index([status])
-  @@map("Order")
-}
-
-model OrderItem {
-  id              String @id @default(uuid()) @db.Uuid
-  orderId         String @db.Uuid
-  productId       String @db.Uuid
-  productName     String @db.VarChar(120)
-  unitPriceInCents Int
-  quantity        Int
-
-  order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
-
-  @@index([orderId])
-  @@index([productId])
-  @@map("OrderItem")
-}
-
 model Payment {
   id                String        @id @default(uuid()) @db.Uuid
-  orderId           String        @db.Uuid
+  amountInCents     Int
+  currency          String        @default("BRL") @db.VarChar(3)
+  description       String?       @db.VarChar(200)
   method            PaymentMethod @default(PIX)
   status            PaymentStatus @default(PENDING)
-  amountInCents     Int
-  idempotencyKey    String?       @db.VarChar(100)
+  idempotencyKey    String?       @unique @db.VarChar(100)
   provider          String        @default("juntos-efaz") @db.VarChar(40)
   providerPaymentId String?       @db.VarChar(120)
   providerStatus    String?       @db.VarChar(80)
@@ -107,13 +43,11 @@ model Payment {
   createdAt         DateTime      @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime      @updatedAt @db.Timestamptz(3)
 
-  order  Order          @relation(fields: [orderId], references: [id], onDelete: Restrict)
   events PaymentEvent[]
 
-  @@unique([orderId, idempotencyKey])
-  @@index([orderId])
   @@index([status])
   @@index([providerPaymentId])
+  @@index([createdAt])
   @@map("Payment")
 }
 

@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 
 import {
   Prisma,
-  type Order,
   type Payment,
   type PaymentEventSource,
 } from '@prisma/client';
@@ -10,6 +9,7 @@ import {
 import {
   mapProviderStatus,
   type PaymentGateway,
+  type CreatePaymentInput as ProviderCreatePaymentInput,
   type ProviderPayment,
 } from '../../integrations/payment-gateway';
 import { AppError } from '../../shared/errors/app-error';
@@ -33,26 +33,21 @@ export interface PaymentListResponse {
   meta: PageMeta;
 }
 
-export interface PaymentStateResult {
-  payment: PaymentWithEvents;
-  order: Order;
-}
-
 export interface PaymentService {
-  createForOrder(
-    orderId: string,
+  create(
     input: CreatePaymentInput,
     idempotencyKey?: string,
   ): Promise<CreatePaymentResult>;
   getById(id: string): Promise<PaymentWithEvents>;
   list(filters: ListPaymentsQuery): Promise<PaymentListResponse>;
-  sync(id: string): Promise<PaymentStateResult>;
-  simulate(id: string, outcome: SimulationOutcome): Promise<PaymentStateResult>;
+  sync(id: string): Promise<PaymentWithEvents>;
+  simulate(id: string, outcome: SimulationOutcome): Promise<PaymentWithEvents>;
+  cancel(id: string): Promise<PaymentWithEvents>;
   applyProviderStatusByProviderPaymentId(
     providerPaymentId: string,
     providerStatus: string,
     metadata?: Record<string, Prisma.InputJsonValue | null>,
-  ): Promise<PaymentStateResult>;
+  ): Promise<PaymentWithEvents>;
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -60,6 +55,23 @@ function isUniqueConstraintError(error: unknown): boolean {
     error instanceof Prisma.PrismaClientKnownRequestError &&
     error.code === 'P2002'
   );
+}
+
+function assertSameIdempotentRequest(
+  existing: Payment,
+  amountInCents: number,
+): void {
+  if (existing.amountInCents !== amountInCents) {
+    throw new AppError(
+      409,
+      'IDEMPOTENCY_KEY_REUSED',
+      'A Idempotency-Key já foi usada com outro valor',
+      {
+        idempotencyKey: existing.idempotencyKey,
+        amountInCents: existing.amountInCents,
+      },
+    );
+  }
 }
 
 export function createPaymentService(
@@ -89,118 +101,70 @@ export function createPaymentService(
     return payment;
   }
 
-  async function findOrderOrFail(orderId: string): Promise<Order> {
-    const order = await paymentRepository.findOrderById(orderId);
-
-    if (!order) {
-      throw new AppError(404, 'ORDER_NOT_FOUND', 'Pedido não encontrado');
-    }
-
-    return order;
-  }
-
   async function applyProviderState(
     payment: PaymentWithEvents,
     providerStatus: string,
     source: PaymentEventSource,
     extraMetadata: Record<string, Prisma.InputJsonValue | null> = {},
-  ): Promise<PaymentStateResult> {
+  ): Promise<PaymentWithEvents> {
     const now = new Date();
     const mappedStatus = mapProviderStatus(providerStatus);
 
     if (mappedStatus === undefined || mappedStatus === payment.status) {
-      const updated = await paymentRepository.touchLastSyncedAt(
-        payment.id,
-        now,
-      );
-
-      return { payment: updated, order: await findOrderOrFail(payment.orderId) };
+      return paymentRepository.touchLastSyncedAt(payment.id, now);
     }
 
-    const order = await findOrderOrFail(payment.orderId);
-
-    if (order.status === 'CANCELED') {
+    if (payment.status === 'CANCELED') {
       throw new AppError(
         409,
-        'ORDER_CANCELED',
-        'O pedido foi cancelado e não pode ser pago',
+        'PAYMENT_CANCELED',
+        'O pagamento foi cancelado e não pode ser atualizado',
+        { providerStatus },
       );
     }
 
     assertTransition(payment.status, mappedStatus);
 
-    const updated = await paymentRepository.updateStatusWithEvent({
+    return paymentRepository.updateStatusWithEvent({
       paymentId: payment.id,
-      orderId: payment.orderId,
       fromStatus: payment.status,
       toStatus: mappedStatus,
       source,
       providerStatus,
       lastSyncedAt: now,
-      markOrderPaid: mappedStatus === 'APPROVED',
       metadata: { providerStatus, ...extraMetadata },
     });
-
-    return { payment: updated, order: await findOrderOrFail(payment.orderId) };
   }
 
   return {
-    async createForOrder(
-      orderId: string,
+    async create(
       input: CreatePaymentInput,
       idempotencyKey?: string,
     ): Promise<CreatePaymentResult> {
-      const order = await paymentRepository.findOrderById(orderId);
-
-      if (!order) {
-        throw new AppError(404, 'ORDER_NOT_FOUND', 'Pedido não encontrado');
-      }
-
-      if (order.status !== 'PENDING_PAYMENT') {
-        throw new AppError(
-          409,
-          'ORDER_NOT_PAYABLE',
-          'O pedido não está disponível para pagamento',
-          { status: order.status },
-        );
-      }
-
       if (idempotencyKey) {
-        const existing = await paymentRepository.findByIdempotencyKey(
-          orderId,
-          idempotencyKey,
-        );
+        const existing =
+          await paymentRepository.findByIdempotencyKey(idempotencyKey);
 
         if (existing) {
+          assertSameIdempotentRequest(existing, input.amountInCents);
           return { payment: existing, replayed: true };
         }
-      }
-
-      const pending = await paymentRepository.findPendingByOrder(orderId);
-
-      if (pending) {
-        throw new AppError(
-          409,
-          'PAYMENT_ALREADY_PENDING',
-          'Já existe um pagamento pendente para este pedido',
-          { paymentId: pending.id },
-        );
       }
 
       // The local id is generated before the provider call so it can be used
       // as the provider reference, as required by the integration contract.
       const paymentId = randomUUID();
-      const providerPayment = await gateway.createPayment({
-        amountInCents: order.totalInCents,
+      const description = input.description ?? `Pagamento ${paymentId}`;
+      const providerInput: ProviderCreatePaymentInput = {
+        amountInCents: input.amountInCents,
         currency: 'BRL',
         reference: paymentId,
         method: 'pix',
-        description: `Pedido ${order.id}`,
-      });
+        description,
+      };
+      const providerPayment = await gateway.createPayment(providerInput);
 
-      const localStatus = mapProviderStatus(providerPayment.status);
-
-      if (localStatus === undefined) {
+      if (mapProviderStatus(providerPayment.status) === undefined) {
         logger.warn(
           {
             providerPaymentId: providerPayment.id,
@@ -213,9 +177,10 @@ export function createPaymentService(
       try {
         const payment = await paymentRepository.createWithEvent({
           id: paymentId,
-          orderId,
+          amountInCents: input.amountInCents,
+          currency: 'BRL',
+          description,
           method: input.method,
-          amountInCents: order.totalInCents,
           idempotencyKey,
           provider: providerName,
           providerPaymentId: providerPayment.id,
@@ -229,7 +194,7 @@ export function createPaymentService(
         const replayedPayment = await resolveUniqueConflict(
           error,
           providerPayment,
-          orderId,
+          input.amountInCents,
           idempotencyKey,
           cancelProviderPaymentBestEffort,
         );
@@ -244,21 +209,14 @@ export function createPaymentService(
     },
 
     async getById(id: string): Promise<PaymentWithEvents> {
-      const payment = await paymentRepository.findById(id);
-
-      if (!payment) {
-        throw new AppError(404, 'PAYMENT_NOT_FOUND', 'Pagamento não encontrado');
-      }
-
-      return payment;
+      return findPaymentOrFail(id);
     },
 
     async list(filters: ListPaymentsQuery): Promise<PaymentListResponse> {
-      const { status, orderId, page, pageSize } = filters;
+      const { status, page, pageSize } = filters;
 
       const { items, total } = await paymentRepository.findMany({
         status,
-        orderId,
         page,
         pageSize,
       });
@@ -269,7 +227,7 @@ export function createPaymentService(
       };
     },
 
-    async sync(id: string): Promise<PaymentStateResult> {
+    async sync(id: string): Promise<PaymentWithEvents> {
       const payment = await findPaymentOrFail(id);
 
       if (!payment.providerPaymentId) {
@@ -291,7 +249,7 @@ export function createPaymentService(
       providerPaymentId: string,
       providerStatus: string,
       metadata: Record<string, Prisma.InputJsonValue | null> = {},
-    ): Promise<PaymentStateResult> {
+    ): Promise<PaymentWithEvents> {
       const payment =
         await paymentRepository.findByProviderPaymentId(providerPaymentId);
 
@@ -309,7 +267,7 @@ export function createPaymentService(
     async simulate(
       id: string,
       outcome: SimulationOutcome,
-    ): Promise<PaymentStateResult> {
+    ): Promise<PaymentWithEvents> {
       const payment = await findPaymentOrFail(id);
 
       if (!payment.providerPaymentId) {
@@ -347,43 +305,74 @@ export function createPaymentService(
         confirmationStatus,
       });
     },
+
+    async cancel(id: string): Promise<PaymentWithEvents> {
+      const payment = await findPaymentOrFail(id);
+
+      if (payment.status !== 'PENDING') {
+        throw new AppError(
+          409,
+          'PAYMENT_NOT_CANCELABLE',
+          'Somente pagamentos pendentes podem ser cancelados',
+          { status: payment.status },
+        );
+      }
+
+      let providerStatus: string | undefined;
+      let providerCancel: 'ok' | 'failed' | 'skipped' = 'skipped';
+
+      if (payment.providerPaymentId) {
+        try {
+          const canceled = await gateway.cancelPayment(
+            payment.providerPaymentId,
+          );
+
+          providerStatus = canceled.status;
+          providerCancel = 'ok';
+        } catch (error) {
+          // The local cancel is authoritative: a provider failure must not
+          // leave the payment pending forever.
+          logger.warn(
+            { err: error, providerPaymentId: payment.providerPaymentId },
+            'Failed to cancel the payment on the provider',
+          );
+          providerCancel = 'failed';
+        }
+      }
+
+      return paymentRepository.updateStatusWithEvent({
+        paymentId: payment.id,
+        fromStatus: 'PENDING',
+        toStatus: 'CANCELED',
+        source: 'API',
+        ...(providerStatus !== undefined ? { providerStatus } : {}),
+        lastSyncedAt: new Date(),
+        metadata: { providerCancel },
+      });
+    },
   };
 }
 
 async function resolveUniqueConflict(
   error: unknown,
   providerPayment: ProviderPayment,
-  orderId: string,
+  amountInCents: number,
   idempotencyKey: string | undefined,
   cancelProviderPayment: (providerPaymentId: string) => Promise<void>,
 ): Promise<CreatePaymentResult | null> {
-  if (!isUniqueConstraintError(error)) {
+  if (!isUniqueConstraintError(error) || !idempotencyKey) {
     return null;
   }
 
-  if (idempotencyKey) {
-    const existing = await paymentRepository.findByIdempotencyKey(
-      orderId,
-      idempotencyKey,
-    );
+  const existing =
+    await paymentRepository.findByIdempotencyKey(idempotencyKey);
 
-    if (existing) {
-      await cancelProviderPayment(providerPayment.id);
-      return { payment: existing, replayed: true };
-    }
+  if (!existing) {
+    return null;
   }
 
-  const pending = await paymentRepository.findPendingByOrder(orderId);
+  await cancelProviderPayment(providerPayment.id);
+  assertSameIdempotentRequest(existing, amountInCents);
 
-  if (pending) {
-    await cancelProviderPayment(providerPayment.id);
-    throw new AppError(
-      409,
-      'PAYMENT_ALREADY_PENDING',
-      'Já existe um pagamento pendente para este pedido',
-      { paymentId: pending.id },
-    );
-  }
-
-  return null;
+  return { payment: existing, replayed: true };
 }

@@ -42,6 +42,9 @@ staging) dependem do push no GitHub e de um token válido.
 - [x] Aprovação marca pagamento `APPROVED` e pedido `PAID` na mesma transação.
 - [x] `POST /api/v1/orders/:id/cancel` cancela pedido e pagamento pendente.
 - [x] Pedido pago não pode ser cancelado (`409 ORDER_NOT_CANCELABLE`).
+- [x] `POST /api/v1/webhooks/juntos-sefaz` exige `x-webhook-secret` e deduplica por `eventId`.
+- [x] Webhook `approved` marca pagamento `APPROVED` e pedido `PAID`.
+- [x] Pedido cancelado + webhook `approved` retorna `409 ORDER_CANCELED` sem reabrir o pedido.
 - [x] Erros usam o envelope `{ error: { code, message, details?, requestId } }`.
 
 ## 4. Integração com a Juntos Se Faz
@@ -58,6 +61,7 @@ staging) dependem do push no GitHub e de um token válido.
 - [x] Com `API_KEY` definida, rotas administrativas exigem `x-api-key`.
 - [x] Sem `API_KEY`, a API fica aberta para avaliação.
 - [x] Comparação da API key é timing-safe.
+- [x] Comparação do webhook secret é timing-safe.
 - [x] Helmet aplica headers de segurança, mantendo o Swagger funcional em HTTP.
 - [x] CORS configurável por `CORS_ORIGIN`, incluindo lista separada por vírgula.
 - [x] Rate limit global retorna `429 RATE_LIMITED` no envelope padrão.
@@ -70,7 +74,7 @@ staging) dependem do push no GitHub e de um token válido.
 - [x] `npm ci` instala a partir do lockfile.
 - [x] `npm run lint` passa.
 - [x] `npm run typecheck` passa.
-- [x] `npm test` passa (172 testes em 18 arquivos).
+- [x] `npm test` passa (180 testes em 19 arquivos).
 - [x] `npm run build` passa.
 - [x] `npm run smoke` passa contra o Docker Compose.
 - [x] `docker compose config --quiet` valida o Compose.
@@ -101,6 +105,7 @@ staging) dependem do push no GitHub e de um token válido.
 - [x] README documenta API key, CORS e rate limit.
 - [x] `docs/decisoes.md` registra trade-offs e justificativas.
 - [x] OpenAPI documenta todos os endpoints do MVP, schemas e autenticação.
+- [x] OpenAPI documenta o webhook simulado e avisa que o staging não envia webhooks reais.
 - [x] Swagger UI disponível em `/docs`.
 
 ## 10. Git e entrega

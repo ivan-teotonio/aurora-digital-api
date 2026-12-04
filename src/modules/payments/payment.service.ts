@@ -48,6 +48,11 @@ export interface PaymentService {
   list(filters: ListPaymentsQuery): Promise<PaymentListResponse>;
   sync(id: string): Promise<PaymentStateResult>;
   simulate(id: string, outcome: SimulationOutcome): Promise<PaymentStateResult>;
+  applyProviderStatusByProviderPaymentId(
+    providerPaymentId: string,
+    providerStatus: string,
+    metadata?: Record<string, Prisma.InputJsonValue | null>,
+  ): Promise<PaymentStateResult>;
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -280,6 +285,25 @@ export function createPaymentService(
       );
 
       return applyProviderState(payment, providerPayment.status, 'GATEWAY');
+    },
+
+    async applyProviderStatusByProviderPaymentId(
+      providerPaymentId: string,
+      providerStatus: string,
+      metadata: Record<string, Prisma.InputJsonValue | null> = {},
+    ): Promise<PaymentStateResult> {
+      const payment =
+        await paymentRepository.findByProviderPaymentId(providerPaymentId);
+
+      if (!payment) {
+        throw new AppError(
+          404,
+          'PAYMENT_NOT_FOUND',
+          'Pagamento não encontrado',
+        );
+      }
+
+      return applyProviderState(payment, providerStatus, 'WEBHOOK', metadata);
     },
 
     async simulate(

@@ -131,3 +131,15 @@ model PaymentEvent {
   @@index([paymentId])
   @@map("PaymentEvent")
 }
+
+model WebhookEvent {
+  id                String   @id @default(uuid()) @db.Uuid
+  eventId           String   @unique @db.VarChar(120)
+  providerPaymentId String   @db.VarChar(120)
+  status            String   @db.VarChar(80)
+  paymentId         String?  @db.Uuid
+  receivedAt        DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([providerPaymentId])
+  @@map("WebhookEvent")
+}

@@ -14,6 +14,7 @@ import { customerRoutes } from './modules/customers/customer.routes';
 import { createOrderRoutes } from './modules/orders/order.routes';
 import { createPaymentRoutes } from './modules/payments/payment.routes';
 import { createProductRoutes } from './modules/products/product.routes';
+import { createWebhookRoutes } from './modules/webhooks/webhook.routes';
 import { AppError } from './shared/errors/app-error';
 import { errorHandler } from './shared/errors/error-handler';
 import { logger } from './shared/logger';
@@ -26,6 +27,7 @@ export interface CreateAppOptions {
   paymentProvider?: string;
   enableSimulation?: boolean;
   apiKey?: string;
+  webhookSecret?: string;
   corsOrigin?: string;
   rateLimitWindowMs?: number;
   rateLimitMax?: number;
@@ -50,6 +52,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const paymentProvider = options.paymentProvider ?? env.PAYMENT_PROVIDER;
   const enableSimulation = options.enableSimulation ?? env.ENABLE_SIMULATION;
   const apiKey = options.apiKey ?? env.API_KEY;
+  const webhookSecret = options.webhookSecret ?? env.WEBHOOK_SECRET;
   const corsOrigin = options.corsOrigin ?? env.CORS_ORIGIN;
   const rateLimitWindowMs =
     options.rateLimitWindowMs ?? env.RATE_LIMIT_WINDOW_MS;
@@ -141,6 +144,10 @@ export function createApp(options: CreateAppOptions = {}): Express {
       enableSimulation,
       apiKey,
     }),
+  );
+  app.use(
+    '/api/v1/webhooks',
+    createWebhookRoutes(paymentGateway, paymentProvider, { webhookSecret }),
   );
 
   app.use((_req, _res, next) => {

@@ -1,18 +1,7 @@
-import { timingSafeEqual } from 'node:crypto';
-
 import type { RequestHandler } from 'express';
 
 import { AppError } from '../errors/app-error';
-
-function secureEquals(provided: string, expected: string): boolean {
-  const providedBuffer = Buffer.from(provided);
-  const expectedBuffer = Buffer.from(expected);
-
-  return (
-    providedBuffer.length === expectedBuffer.length &&
-    timingSafeEqual(providedBuffer, expectedBuffer)
-  );
-}
+import { secureEquals } from './secret';
 
 /**
  * Protects administrative routes with the optional `x-api-key` header.

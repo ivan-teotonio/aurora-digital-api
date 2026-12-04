@@ -31,6 +31,7 @@ services:
       PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-juntos-efaz}
       ENABLE_SIMULATION: ${ENABLE_SIMULATION:-false}
       API_KEY: ${API_KEY:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
     depends_on:
       db:
         condition: service_healthy

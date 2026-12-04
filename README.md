@@ -304,6 +304,7 @@ real de segredo é versionado.
 | `JUNTOS_EFAZ_TIMEOUT_MS` | `10000` | Timeout das chamadas ao gateway. |
 | `ENABLE_SIMULATION` | `false` | Habilita `POST /api/v1/payments/:id/simulate`. |
 | `API_KEY` | vazio | Chave opcional para rotas administrativas via header `x-api-key`. Vazia deixa a API aberta para avaliação. |
+| `WEBHOOK_SECRET` | vazio | Segredo do webhook simulado via header `x-webhook-secret`. Vazio responde `503 WEBHOOK_NOT_CONFIGURED`. |
 | `CORS_ORIGIN` | `*` | Origem permitida pelo CORS. |
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Janela do rate limit global, em milissegundos. |
 | `RATE_LIMIT_MAX` | `120` | Máximo de requisições por janela. |
@@ -345,6 +346,7 @@ Base: `/api/v1`. Datas em ISO 8601 UTC. Erros seguem o envelope:
 | `GET` | `/api/v1/payments/:id` | Detalha pagamento. | Inclui eventos em ordem cronológica. |
 | `POST` | `/api/v1/payments/:id/sync` | Sincroniza com o provedor. | Retorna `{ payment, order }`. |
 | `POST` | `/api/v1/payments/:id/simulate` | Simula aprovação, recusa ou cancelamento. | Exige `ENABLE_SIMULATION=true`. |
+| `POST` | `/api/v1/webhooks/juntos-sefaz` | Recebe webhook simulado de status. | `x-webhook-secret`; deduplicação por `eventId`. |
 
 ### Idempotência do pagamento
 
@@ -473,6 +475,38 @@ O staging não persiste os pagamentos. Por isso a simulação:
 - faz um `GET` de confirmação apenas como melhor esforço e grava
   `confirmationStatus` no metadata do evento;
 - é uma ferramenta de demonstração, não uma regra de produção.
+
+### Webhook simulado
+
+O staging da Juntos Se Faz **não envia webhooks reais**. O endpoint abaixo
+existe apenas para simular notificações localmente e validar a idempotência.
+Para habilitá-lo no Docker, defina `WEBHOOK_SECRET` antes de subir os
+containers (por exemplo, `WEBHOOK_SECRET=demo docker compose up --build`).
+
+```http
+POST /api/v1/webhooks/juntos-sefaz
+x-webhook-secret: <WEBHOOK_SECRET>
+Content-Type: application/json
+
+{
+  "eventId": "evt_0123456789abcdef",
+  "providerPaymentId": "<providerPaymentId do pagamento>",
+  "status": "approved"
+}
+```
+
+Comportamento:
+
+- sem `WEBHOOK_SECRET` configurado → `503 WEBHOOK_NOT_CONFIGURED`;
+- header ausente ou incorreto → `401 UNAUTHORIZED`;
+- evento novo → grava `WebhookEvent`, localiza o pagamento por
+  `providerPaymentId` e reutiliza a transição do `sync` com
+  `source = WEBHOOK`;
+- `approved` marca o pagamento como `APPROVED` e o pedido como `PAID`;
+- mesmo `eventId` repetido → `200` com `duplicate: true`, sem novo efeito;
+- pedido cancelado + `approved` → `409 ORDER_CANCELED` e o marcador do evento
+  é removido para permitir nova tentativa;
+- `providerPaymentId` desconhecido → `404 PAYMENT_NOT_FOUND`.
 
 ### Cancelamento
 
@@ -703,8 +737,9 @@ Resumo; a justificativa completa está em [`docs/decisoes.md`](docs/decisoes.md)
 - **Staging não persiste:** o gateway de staging não guarda pagamentos e pode
   continuar retornando `pending`. A simulação usa o status da ação e o banco
   local é a fonte da verdade.
-- **Sem webhook real:** o staging não oferece webhook. O enum
-  `PaymentEventSource` já prevê `WEBHOOK`, mas não há receptor implementado.
+- **Webhook apenas simulado:** o staging não envia webhooks reais. O endpoint
+  `POST /api/v1/webhooks/juntos-sefaz` existe para demonstração local, com
+  `x-webhook-secret` e deduplicação por `eventId`.
 - **Sem autenticação de cliente:** o cadastro de cliente existe para vincular
   pedidos e demonstrar integridade referencial. Não há login, sessão ou JWT.
 - **API key opcional:** protege rotas administrativas quando configurada; sem

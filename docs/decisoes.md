@@ -239,10 +239,10 @@ um service container limpo. O `docker/init.sql` cria `aurora_test`; o setup
 global aplica migrations e seed.
 
 **Quais são as limitações?**
-Staging sem persistência, sem webhook real, sem autenticação de cliente, sem
-reembolso exposto, somente PIX e sem deploy público. O `npm audit` também
-reporta vulnerabilidades transitivas do tooling do Prisma 6, documentadas no
-README.
+Staging sem persistência, sem webhook real (há apenas um receptor simulado
+idempotente), sem autenticação de cliente, sem reembolso exposto, somente PIX e
+sem deploy público. O `npm audit` também reporta vulnerabilidades transitivas do
+tooling do Prisma 6, documentadas no README.
 
 ---
 
@@ -250,7 +250,8 @@ README.
 
 - Trocar o adapter fake por um contrato automatizado opcional contra o staging,
   executado apenas sob demanda (`RUN_GATEWAY_CONTRACT_TEST=true`).
-- Adicionar webhook idempotente quando o provedor oferecer suporte real.
+- Ligar o webhook simulado ao provedor quando ele oferecer suporte real a
+  notificações.
 - Introduzir um outbox para eventos de pagamento se o volume justificar.
 - Migrar para Prisma 7 quando houver tempo para adaptar ESM, `prisma.config.ts`
   e driver adapter.

@@ -29,6 +29,13 @@ info:
     do gateway (`approve`, `decline` ou `cancel`), usa o status retornado pela
     ação e registra o evento com `source = SIMULATION`. A simulação exige
     `ENABLE_SIMULATION=true`.
+
+    ## Webhook simulado
+
+    O staging da Juntos Se Faz **não envia webhooks reais**. O endpoint
+    `POST /api/v1/webhooks/juntos-sefaz` existe apenas para simular
+    notificações localmente, com autenticação por `x-webhook-secret` e
+    deduplicação pelo `eventId`.
   contact:
     name: Aurora Digital
 servers:
@@ -45,6 +52,8 @@ tags:
     description: Pedidos e seus itens.
   - name: Payments
     description: Pagamentos PIX e histórico de eventos.
+  - name: Webhooks
+    description: Recebimento de webhooks simulados da Juntos Se Faz.
 paths:
   /health:
     get:
@@ -800,6 +809,109 @@ paths:
                         to: APPROVED
         '502':
           $ref: '#/components/responses/ProviderUnavailable'
+  /api/v1/webhooks/juntos-sefaz:
+    post:
+      tags: [Webhooks]
+      summary: Recebe um webhook simulado da Juntos Se Faz
+      description: |
+        Endpoint para testes locais. O staging da Juntos Se Faz **não envia
+        webhooks reais**; use esta rota para simular notificações de status.
+
+        O cabeçalho `x-webhook-secret` deve corresponder a `WEBHOOK_SECRET`.
+        Quando `WEBHOOK_SECRET` está vazio, a rota responde `503
+        WEBHOOK_NOT_CONFIGURED`.
+
+        A deduplicação é feita pelo `eventId`: repetir o mesmo `eventId`
+        retorna `200` com `duplicate: true` e não reprocessa o evento. O
+        pagamento é localizado por `providerPaymentId` e a transição reutiliza
+        as mesmas regras do `sync`, incluindo a recusa de aprovar pedido
+        cancelado (`409 ORDER_CANCELED`).
+      operationId: receiveJuntosSefazWebhook
+      security:
+        - WebhookSecretAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookPayload'
+            examples:
+              approved:
+                value:
+                  eventId: evt_0123456789abcdef
+                  providerPaymentId: payments_0123456789abcdef
+                  status: approved
+      responses:
+        '200':
+          description: Evento recebido ou já processado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookResponse'
+              examples:
+                processed:
+                  value:
+                    received: true
+                    duplicate: false
+                    paymentId: 11111111-1111-4111-8111-111111111111
+                duplicate:
+                  value:
+                    received: true
+                    duplicate: true
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          description: Webhook secret inválido ou ausente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                unauthorized:
+                  value:
+                    error:
+                      code: UNAUTHORIZED
+                      message: Webhook secret inválido ou ausente
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+        '404':
+          description: Pagamento não encontrado para o providerPaymentId informado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                notFound:
+                  value:
+                    error:
+                      code: PAYMENT_NOT_FOUND
+                      message: Pagamento não encontrado
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+        '409':
+          description: Pedido cancelado ou transição inválida
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                orderCanceled:
+                  value:
+                    error:
+                      code: ORDER_CANCELED
+                      message: O pedido foi cancelado e não pode ser pago
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
+        '503':
+          description: Webhook não configurado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                notConfigured:
+                  value:
+                    error:
+                      code: WEBHOOK_NOT_CONFIGURED
+                      message: 'Webhook desabilitado: configure WEBHOOK_SECRET'
+                      requestId: 3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f
 components:
   securitySchemes:
     ApiKeyAuth:
@@ -809,6 +921,14 @@ components:
       description: |
         Chave administrativa opcional. Obrigatória apenas quando `API_KEY`
         está configurada no ambiente.
+    WebhookSecretAuth:
+      type: apiKey
+      in: header
+      name: x-webhook-secret
+      description: |
+        Segredo compartilhado do webhook simulado, correspondente a
+        `WEBHOOK_SECRET`. Quando `WEBHOOK_SECRET` está vazio, a rota responde
+        `503 WEBHOOK_NOT_CONFIGURED`.
   headers:
     RequestId:
       description: Identificador da requisição, também aceito no cabeçalho de entrada.
@@ -1367,3 +1487,45 @@ components:
           $ref: '#/components/schemas/PaymentWithEvents'
         order:
           $ref: '#/components/schemas/Order'
+    WebhookPayload:
+      type: object
+      required: [eventId, providerPaymentId, status]
+      properties:
+        eventId:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Identificador único do evento, usado para deduplicação.
+          example: evt_0123456789abcdef
+        providerPaymentId:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Identificador do pagamento no provedor.
+          example: payments_0123456789abcdef
+        status:
+          type: string
+          enum:
+            - pending
+            - approved
+            - declined
+            - failed
+            - cancelled
+            - canceled
+            - refunded
+          example: approved
+    WebhookResponse:
+      type: object
+      required: [received, duplicate]
+      properties:
+        received:
+          type: boolean
+          example: true
+        duplicate:
+          type: boolean
+          description: '`true` quando o `eventId` já foi processado.'
+          example: false
+        paymentId:
+          type: string
+          format: uuid
+          description: Presente quando o evento foi aplicado a um pagamento.

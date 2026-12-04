@@ -22,6 +22,7 @@ const envSchema = z.object({
   JUNTOS_EFAZ_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
   ENABLE_SIMULATION: booleanFromString,
   API_KEY: z.string().default(''),
+  WEBHOOK_SECRET: z.string().default(''),
   CORS_ORIGIN: z.string().default('*'),
   LOG_LEVEL: z
     .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])

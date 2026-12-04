@@ -85,6 +85,19 @@ export const paymentRepository = {
     });
   },
 
+  findByProviderPaymentId(
+    providerPaymentId: string,
+  ): Promise<PaymentWithEvents | null> {
+    return prisma.payment.findFirst({
+      where: { providerPaymentId },
+      include: paymentEventsInclude,
+      // The fake gateway restarts its sequence, so provider ids can repeat
+      // across process lifetimes when the database is persisted. Prefer the
+      // most recent payment for that reference.
+      orderBy: { createdAt: 'desc' },
+    });
+  },
+
   async findMany(filters: PaymentFilters): Promise<PaymentListResult> {
     const where: Prisma.PaymentWhereInput = {};
 

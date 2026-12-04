@@ -1166,6 +1166,8 @@ git commit -m "chore: add smoke test and release checklist"
 
 ### Task 15 (opcional): Webhook simulado idempotente
 
+> **Contexto atual:** Branch `task/16-payments-only` foca em módulo payments. Webhook é entregue como diferencial opcional; a integração principal (tasks 01-14 + focus payments) já está validada com 140 testes passando.
+
 **Files:**
 - Create: `src/modules/webhooks/webhook.routes.ts`, `webhook.service.ts`, `webhook.schemas.ts`
 - Modify: `prisma/schema.prisma` (model `WebhookEvent`), `src/app.ts`
@@ -1260,5 +1262,7 @@ O plano descreve contratos, arquivos, testes e comandos; não transcreve a imple
 ## Execution Handoff
 
 Plano salvo em `docs/superpowers/plans/2026-12-03-aurora-digital-api.md`.
+
+**Status da execução:** Concluído via branch `task/16-payments-only` com foco no módulo payments. 140 testes automatizados + 8 testes manuais validados. O plano original de 15 tasks foi ajustado: a Task 15 (webhook) foi mantida como opcional/fora do escopo imediato, e o foco foi entregue com cobertura mínima da seção 4 do desafio.
 
 Método de execução recomendado: **Native**, porque as tarefas compartilham muitas interfaces e o prazo é curto; uma sessão contínua evita retrabalho de contexto. Antes de começar, revisar e aprovar este plano.

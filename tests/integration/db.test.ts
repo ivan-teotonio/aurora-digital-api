@@ -1,7 +1,12 @@
+import { randomUUID } from 'node:crypto';
+
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { prisma } from '../../src/shared/prisma';
 import { disconnectDatabase } from '../helpers/db';
+import { SEEDED_PAYMENT_IDS } from '../helpers/payments';
+
+const KEY_PREFIX = 'db-test-';
 
 describe('database', () => {
   beforeAll(async () => {
@@ -9,49 +14,62 @@ describe('database', () => {
   });
 
   afterAll(async () => {
+    await prisma.payment.deleteMany({
+      where: { idempotencyKey: { startsWith: KEY_PREFIX } },
+    });
     await disconnectDatabase();
   });
 
-  it('connects and has seeded products', async () => {
-    const products = await prisma.product.findMany();
+  it('connects and has the seeded demo payments', async () => {
+    const payments = await prisma.payment.findMany({
+      where: { id: { in: [...SEEDED_PAYMENT_IDS] } },
+      orderBy: { id: 'asc' },
+    });
 
-    expect(products.length).toBeGreaterThanOrEqual(3);
-    expect(products.every((product) => product.active)).toBe(true);
+    expect(payments).toHaveLength(2);
+    expect(payments.map((payment) => payment.status)).toEqual([
+      'APPROVED',
+      'DECLINED',
+    ]);
+    expect(payments.every((payment) => payment.amountInCents > 0)).toBe(true);
   });
 
-  it('has the demo customer with a normalized price seed', async () => {
-    const customer = await prisma.customer.findUnique({
-      where: { email: 'cliente@aurora.dev' },
-    });
-    const ebook = await prisma.product.findFirst({
-      where: { name: 'E-book de Node.js' },
-    });
-
-    expect(customer).not.toBeNull();
-    expect(ebook?.priceInCents).toBe(4990);
-  });
-
-  it('allows only one PENDING payment per order', async () => {
-    const customer = await prisma.customer.create({
-      data: { name: 'Cliente Teste', email: `db-test-${Date.now()}@aurora.dev` },
-    });
-    const order = await prisma.order.create({
-      data: { customerId: customer.id, totalInCents: 4990 },
-    });
-    const paymentData = {
-      orderId: order.id,
-      amountInCents: 4990,
-      status: 'PENDING' as const,
+  it('enforces a unique Idempotency-Key globally', async () => {
+    const key = `${KEY_PREFIX}${randomUUID()}`;
+    const data = {
+      amountInCents: 2500,
+      idempotencyKey: key,
     };
 
-    await prisma.payment.create({ data: paymentData });
+    await prisma.payment.create({ data });
 
-    await expect(prisma.payment.create({ data: paymentData })).rejects.toMatchObject({
-      code: 'P2002',
+    await expect(
+      prisma.payment.create({ data }),
+    ).rejects.toMatchObject({ code: 'P2002' });
+  });
+
+  it('cascades payment events when a payment is deleted', async () => {
+    const payment = await prisma.payment.create({
+      data: {
+        amountInCents: 3000,
+        events: {
+          create: {
+            fromStatus: null,
+            toStatus: 'PENDING',
+            source: 'API',
+          },
+        },
+      },
     });
 
-    await prisma.payment.deleteMany({ where: { orderId: order.id } });
-    await prisma.order.delete({ where: { id: order.id } });
-    await prisma.customer.delete({ where: { id: customer.id } });
+    expect(
+      await prisma.paymentEvent.count({ where: { paymentId: payment.id } }),
+    ).toBe(1);
+
+    await prisma.payment.delete({ where: { id: payment.id } });
+
+    expect(
+      await prisma.paymentEvent.count({ where: { paymentId: payment.id } }),
+    ).toBe(0);
   });
 });

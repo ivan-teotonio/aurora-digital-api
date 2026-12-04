@@ -1,16 +1,14 @@
 import { randomUUID } from 'node:crypto';
 
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { createApp } from '../../src/app';
 import { prisma } from '../../src/shared/prisma';
 import { ControllableGateway } from '../helpers/controllable-gateway';
-import { disconnectDatabase } from '../helpers/db';
+import { createPayment, resetTestPayments } from '../helpers/payments';
 
-const TEST_PREFIX = 'task15-webhook';
-const TEST_DOMAIN = '@task15-webhook.test';
-const WEBHOOK_SECRET = 'task15-webhook-secret';
+const WEBHOOK_SECRET = 'task16-webhook-secret';
 
 const gateway = new ControllableGateway();
 const app = createApp({ paymentGateway: gateway, webhookSecret: WEBHOOK_SECRET });
@@ -19,58 +17,8 @@ const unconfiguredApp = createApp({
   webhookSecret: '',
 });
 
-interface CreatedOrder {
-  orderId: string;
-  paymentId: string;
-  providerPaymentId: string;
-}
-
 function newEventId(): string {
-  return `${TEST_PREFIX}-${randomUUID()}`;
-}
-
-async function createOrderAndPayment(
-  application = app,
-): Promise<CreatedOrder> {
-  const customer = await request(application)
-    .post('/api/v1/customers')
-    .send({
-      name: 'Cliente Task 15 Webhook',
-      email: `${TEST_PREFIX}-${randomUUID()}${TEST_DOMAIN}`,
-    });
-
-  expect(customer.status).toBe(201);
-
-  const product = await request(application)
-    .post('/api/v1/products')
-    .send({
-      name: `${TEST_PREFIX} product ${randomUUID()}`,
-      description: 'Produto criado pela suíte de webhook.',
-      priceInCents: 4990,
-    });
-
-  expect(product.status).toBe(201);
-
-  const order = await request(application)
-    .post('/api/v1/orders')
-    .send({
-      customerId: customer.body.id,
-      items: [{ productId: product.body.id, quantity: 2 }],
-    });
-
-  expect(order.status).toBe(201);
-
-  const payment = await request(application)
-    .post(`/api/v1/orders/${order.body.id}/payments`)
-    .send({ method: 'PIX' });
-
-  expect(payment.status).toBe(201);
-
-  return {
-    orderId: order.body.id,
-    paymentId: payment.body.id,
-    providerPaymentId: payment.body.providerPaymentId,
-  };
+  return `task16-webhook-${randomUUID()}`;
 }
 
 function sendWebhook(
@@ -89,58 +37,16 @@ function sendWebhook(
   return requestBuilder.send(body);
 }
 
-async function deleteTestData(): Promise<void> {
-  await prisma.webhookEvent.deleteMany({
-    where: { eventId: { startsWith: TEST_PREFIX } },
-  });
-
-  const [customers, products] = await Promise.all([
-    prisma.customer.findMany({
-      where: { email: { endsWith: TEST_DOMAIN } },
-      select: { id: true },
-    }),
-    prisma.product.findMany({
-      where: { name: { startsWith: TEST_PREFIX } },
-      select: { id: true },
-    }),
-  ]);
-
-  const customerIds = customers.map((customer) => customer.id);
-  const productIds = products.map((product) => product.id);
-
-  const orders = await prisma.order.findMany({
-    where: {
-      OR: [
-        { customerId: { in: customerIds } },
-        { items: { some: { productId: { in: productIds } } } },
-      ],
-    },
-    select: { id: true },
-  });
-  const orderIds = orders.map((order) => order.id);
-
-  await prisma.payment.deleteMany({ where: { orderId: { in: orderIds } } });
-  await prisma.order.deleteMany({ where: { id: { in: orderIds } } });
-  await prisma.product.deleteMany({ where: { id: { in: productIds } } });
-  await prisma.customer.deleteMany({ where: { id: { in: customerIds } } });
-}
-
 describe('POST /api/v1/webhooks/juntos-sefaz', () => {
-  beforeAll(deleteTestData);
-
-  afterAll(async () => {
-    await deleteTestData();
-    await disconnectDatabase();
-  });
+  beforeEach(resetTestPayments);
+  afterEach(resetTestPayments);
 
   describe('authentication', () => {
     it('returns 503 when WEBHOOK_SECRET is not configured', async () => {
-      const created = await createOrderAndPayment();
-
       const response = await sendWebhook(
         {
           eventId: newEventId(),
-          providerPaymentId: created.providerPaymentId,
+          providerPaymentId: 'any-provider-id',
           status: 'approved',
         },
         { application: unconfiguredApp },
@@ -151,11 +57,9 @@ describe('POST /api/v1/webhooks/juntos-sefaz', () => {
     });
 
     it('returns 401 when the secret header is missing', async () => {
-      const created = await createOrderAndPayment();
-
       const response = await sendWebhook({
         eventId: newEventId(),
-        providerPaymentId: created.providerPaymentId,
+        providerPaymentId: 'any-provider-id',
         status: 'approved',
       });
 
@@ -164,12 +68,10 @@ describe('POST /api/v1/webhooks/juntos-sefaz', () => {
     });
 
     it('returns 401 when the secret header is wrong', async () => {
-      const created = await createOrderAndPayment();
-
       const response = await sendWebhook(
         {
           eventId: newEventId(),
-          providerPaymentId: created.providerPaymentId,
+          providerPaymentId: 'any-provider-id',
           status: 'approved',
         },
         { secret: 'wrong-secret' },
@@ -181,14 +83,14 @@ describe('POST /api/v1/webhooks/juntos-sefaz', () => {
   });
 
   describe('processing', () => {
-    it('approves the payment and marks the order as paid', async () => {
-      const created = await createOrderAndPayment();
+    it('approves the payment and records the event', async () => {
+      const created = await createPayment(app);
       const eventId = newEventId();
 
       const response = await sendWebhook(
         {
           eventId,
-          providerPaymentId: created.providerPaymentId,
+          providerPaymentId: created.providerPaymentId as string,
           status: 'approved',
         },
         { secret: WEBHOOK_SECRET },
@@ -198,25 +100,21 @@ describe('POST /api/v1/webhooks/juntos-sefaz', () => {
       expect(response.body).toMatchObject({
         received: true,
         duplicate: false,
-        paymentId: created.paymentId,
+        paymentId: created.id,
       });
 
       const payment = await request(app).get(
-        `/api/v1/payments/${created.paymentId}`,
+        `/api/v1/payments/${created.id}`,
       );
 
       expect(payment.status).toBe(200);
       expect(payment.body.status).toBe('APPROVED');
       expect(payment.body.events[payment.body.events.length - 1]).toMatchObject({
+        fromStatus: 'PENDING',
         toStatus: 'APPROVED',
         source: 'WEBHOOK',
         metadata: { eventId },
       });
-
-      const order = await request(app).get(`/api/v1/orders/${created.orderId}`);
-
-      expect(order.status).toBe(200);
-      expect(order.body.status).toBe('PAID');
 
       const stored = await prisma.webhookEvent.findUnique({
         where: { eventId },
@@ -226,16 +124,37 @@ describe('POST /api/v1/webhooks/juntos-sefaz', () => {
         eventId,
         providerPaymentId: created.providerPaymentId,
         status: 'approved',
-        paymentId: created.paymentId,
+        paymentId: created.id,
       });
     });
 
+    it('declines the payment', async () => {
+      const created = await createPayment(app);
+
+      const response = await sendWebhook(
+        {
+          eventId: newEventId(),
+          providerPaymentId: created.providerPaymentId as string,
+          status: 'declined',
+        },
+        { secret: WEBHOOK_SECRET },
+      );
+
+      expect(response.status).toBe(200);
+
+      const payment = await request(app).get(
+        `/api/v1/payments/${created.id}`,
+      );
+
+      expect(payment.body.status).toBe('DECLINED');
+    });
+
     it('ignores a repeated eventId without duplicating effects', async () => {
-      const created = await createOrderAndPayment();
+      const created = await createPayment(app);
       const eventId = newEventId();
       const payload = {
         eventId,
-        providerPaymentId: created.providerPaymentId,
+        providerPaymentId: created.providerPaymentId as string,
         status: 'approved',
       };
 
@@ -253,25 +172,21 @@ describe('POST /api/v1/webhooks/juntos-sefaz', () => {
       expect(second.body).toEqual({ received: true, duplicate: true });
 
       const payment = await request(app).get(
-        `/api/v1/payments/${created.paymentId}`,
+        `/api/v1/payments/${created.id}`,
       );
 
       expect(payment.body.status).toBe('APPROVED');
-
-      const order = await request(app).get(`/api/v1/orders/${created.orderId}`);
-
-      expect(order.body.status).toBe('PAID');
 
       const events = await prisma.webhookEvent.count({ where: { eventId } });
 
       expect(events).toBe(1);
     });
 
-    it('returns 409 ORDER_CANCELED when the order was canceled', async () => {
-      const created = await createOrderAndPayment();
+    it('returns 409 PAYMENT_CANCELED when the payment was canceled', async () => {
+      const created = await createPayment(app);
 
       const canceled = await request(app).post(
-        `/api/v1/orders/${created.orderId}/cancel`,
+        `/api/v1/payments/${created.id}/cancel`,
       );
 
       expect(canceled.status).toBe(200);
@@ -281,18 +196,20 @@ describe('POST /api/v1/webhooks/juntos-sefaz', () => {
       const response = await sendWebhook(
         {
           eventId,
-          providerPaymentId: created.providerPaymentId,
+          providerPaymentId: created.providerPaymentId as string,
           status: 'approved',
         },
         { secret: WEBHOOK_SECRET },
       );
 
       expect(response.status).toBe(409);
-      expect(response.body.error.code).toBe('ORDER_CANCELED');
+      expect(response.body.error.code).toBe('PAYMENT_CANCELED');
 
-      const order = await request(app).get(`/api/v1/orders/${created.orderId}`);
+      const payment = await request(app).get(
+        `/api/v1/payments/${created.id}`,
+      );
 
-      expect(order.body.status).toBe('CANCELED');
+      expect(payment.body.status).toBe('CANCELED');
 
       // The event marker is rolled back so a later retry is not ignored.
       const events = await prisma.webhookEvent.count({ where: { eventId } });

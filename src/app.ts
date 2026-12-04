@@ -10,10 +10,7 @@ import { env } from './config/env';
 import { registerSwagger } from './docs/swagger';
 import type { PaymentGateway } from './integrations/payment-gateway';
 import { createPaymentGateway } from './integrations/payment-gateway.factory';
-import { customerRoutes } from './modules/customers/customer.routes';
-import { createOrderRoutes } from './modules/orders/order.routes';
 import { createPaymentRoutes } from './modules/payments/payment.routes';
-import { createProductRoutes } from './modules/products/product.routes';
 import { createWebhookRoutes } from './modules/webhooks/webhook.routes';
 import { AppError } from './shared/errors/app-error';
 import { errorHandler } from './shared/errors/error-handler';
@@ -135,9 +132,6 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   registerSwagger(app);
 
-  app.use('/api/v1/products', createProductRoutes(apiKey));
-  app.use('/api/v1/customers', customerRoutes);
-  app.use('/api/v1/orders', createOrderRoutes(paymentGateway));
   app.use(
     '/api/v1',
     createPaymentRoutes(paymentGateway, paymentProvider, {

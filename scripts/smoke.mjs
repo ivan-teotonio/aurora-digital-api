@@ -8,6 +8,7 @@ const BASE_URL = (process.env.SMOKE_BASE_URL ?? 'http://localhost:3000').replace
   '',
 );
 const API_KEY = process.env.API_KEY ?? '';
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET ?? '';
 const TIMEOUT_MS = Number(process.env.SMOKE_TIMEOUT_MS ?? 15_000);
 
 class SmokeError extends Error {}
@@ -77,71 +78,36 @@ async function request(method, path, options = {}) {
 
 async function run() {
   const runId = randomUUID();
-  const label = runId.slice(0, 8);
+  const idempotencyKey = `smoke-${runId}`;
 
   const health = await request('GET', '/health', { expectedStatus: 200 });
 
   assert(health?.status === 'ok', 'Health check não retornou status "ok"');
 
-  const product = await request('POST', '/api/v1/products', {
+  const payment = await request('POST', '/api/v1/payments', {
     expectedStatus: 201,
+    headers: { 'idempotency-key': idempotencyKey },
     body: {
-      name: `Smoke ${label}`,
-      description: 'Produto criado pelo smoke test.',
-      priceInCents: 4990,
+      amountInCents: 4990,
+      description: `Pagamento smoke ${runId.slice(0, 8)}`,
     },
   });
 
-  assert(
-    typeof product?.id === 'string',
-    'Produto criado sem identificador',
-  );
-
-  const customer = await request('POST', '/api/v1/customers', {
-    expectedStatus: 201,
-    body: {
-      name: `Smoke Cliente ${label}`,
-      email: `smoke-${runId}@example.com`,
-    },
-  });
-
-  assert(
-    typeof customer?.id === 'string',
-    'Cliente criado sem identificador',
-  );
-
-  const order = await request('POST', '/api/v1/orders', {
-    expectedStatus: 201,
-    body: {
-      customerId: customer.id,
-      items: [{ productId: product.id, quantity: 2 }],
-    },
-  });
-
-  assert(typeof order?.id === 'string', 'Pedido criado sem identificador');
-  assert(
-    order.totalInCents === 9980,
-    `Total do pedido inesperado: ${order.totalInCents}`,
-  );
-
-  const payment = await request(
-    'POST',
-    `/api/v1/orders/${order.id}/payments`,
-    {
-      expectedStatus: 201,
-      headers: { 'idempotency-key': `smoke-${runId}` },
-      body: { method: 'PIX' },
-    },
-  );
-
-  assert(
-    typeof payment?.id === 'string',
-    'Pagamento criado sem identificador',
-  );
+  assert(typeof payment?.id === 'string', 'Pagamento criado sem identificador');
+  assert(payment.status === 'PENDING', `Status inesperado: ${payment.status}`);
   assert(
     typeof payment.providerPaymentId === 'string',
     'Pagamento criado sem referência no provedor',
   );
+  assert(typeof payment.pixCode === 'string', 'Pagamento criado sem pixCode');
+
+  const replay = await request('POST', '/api/v1/payments', {
+    expectedStatus: 200,
+    headers: { 'idempotency-key': idempotencyKey },
+    body: { amountInCents: 4990 },
+  });
+
+  assert(replay.id === payment.id, 'Idempotência retornou outro pagamento');
 
   const simulation = await request(
     'POST',
@@ -153,27 +119,69 @@ async function run() {
   );
 
   assert(
-    simulation?.payment?.status === 'APPROVED',
-    `Pagamento não foi aprovado: ${simulation?.payment?.status}`,
+    simulation?.status === 'APPROVED',
+    `Pagamento não foi aprovado: ${simulation?.status}`,
   );
 
-  const paidOrder = await request('GET', `/api/v1/orders/${order.id}`, {
+  const detail = await request('GET', `/api/v1/payments/${payment.id}`, {
     expectedStatus: 200,
   });
 
   assert(
-    paidOrder?.status === 'PAID',
-    `Pedido não foi marcado como PAID: ${paidOrder?.status}`,
+    detail?.status === 'APPROVED',
+    `Pagamento aprovado não foi persistido: ${detail?.status}`,
+  );
+  assert(
+    Array.isArray(detail.events) && detail.events.length === 2,
+    'Histórico do pagamento não registrou a transição',
   );
 
-  return { orderId: order.id, paymentId: payment.id };
+  if (WEBHOOK_SECRET) {
+    const webhookPayment = await request('POST', '/api/v1/payments', {
+      expectedStatus: 201,
+      body: {
+        amountInCents: 9990,
+        description: `Webhook smoke ${runId.slice(0, 8)}`,
+      },
+    });
+    const eventId = `smoke-${runId}`;
+    const webhookBody = {
+      eventId,
+      providerPaymentId: webhookPayment.providerPaymentId,
+      status: 'approved',
+    };
+
+    const webhook = await request('POST', '/api/v1/webhooks/juntos-sefaz', {
+      expectedStatus: 200,
+      headers: { 'x-webhook-secret': WEBHOOK_SECRET },
+      body: webhookBody,
+    });
+
+    assert(
+      webhook?.paymentId === webhookPayment.id,
+      'Webhook não atualizou o pagamento esperado',
+    );
+
+    const duplicate = await request('POST', '/api/v1/webhooks/juntos-sefaz', {
+      expectedStatus: 200,
+      headers: { 'x-webhook-secret': WEBHOOK_SECRET },
+      body: webhookBody,
+    });
+
+    assert(
+      duplicate?.duplicate === true,
+      'Webhook repetido não foi tratado como duplicado',
+    );
+  }
+
+  return { paymentId: payment.id };
 }
 
 try {
   const result = await run();
 
   console.log('SMOKE OK');
-  console.log(`pedido=${result.orderId} pagamento=${result.paymentId}`);
+  console.log(`pagamento=${result.paymentId}`);
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
 

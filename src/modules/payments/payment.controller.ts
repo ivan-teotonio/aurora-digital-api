@@ -7,7 +7,6 @@ import {
   idempotencyKeySchema,
   type CreatePaymentInput,
   type ListPaymentsQuery,
-  type OrderPaymentParams,
   type PaymentParams,
   type SimulatePaymentInput,
 } from './payment.schemas';
@@ -36,13 +35,11 @@ export function createPaymentController(
 
   return {
     create: asyncHandler(async (req: Request, res: Response) => {
-      const { id: orderId } = req.params as unknown as OrderPaymentParams;
       const header = req.header('idempotency-key');
       const idempotencyKey =
         header === undefined ? undefined : idempotencyKeySchema.parse(header);
 
-      const result = await paymentService.createForOrder(
-        orderId,
+      const result = await paymentService.create(
         req.body as CreatePaymentInput,
         idempotencyKey,
       );
@@ -67,9 +64,9 @@ export function createPaymentController(
 
     sync: asyncHandler(async (req: Request, res: Response) => {
       const { id } = req.params as unknown as PaymentParams;
-      const result = await paymentService.sync(id);
+      const payment = await paymentService.sync(id);
 
-      res.status(200).json(result);
+      res.status(200).json(payment);
     }),
 
     simulate: asyncHandler(async (req: Request, res: Response) => {
@@ -77,9 +74,16 @@ export function createPaymentController(
 
       const { id } = req.params as unknown as PaymentParams;
       const { outcome } = req.body as SimulatePaymentInput;
-      const result = await paymentService.simulate(id, outcome);
+      const payment = await paymentService.simulate(id, outcome);
 
-      res.status(200).json(result);
+      res.status(200).json(payment);
+    }),
+
+    cancel: asyncHandler(async (req: Request, res: Response) => {
+      const { id } = req.params as unknown as PaymentParams;
+      const payment = await paymentService.cancel(id);
+
+      res.status(200).json(payment);
     }),
   };
 }

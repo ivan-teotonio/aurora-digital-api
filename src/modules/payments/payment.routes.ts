@@ -1,6 +1,7 @@
 import { Router } from 'express';
 
 import type { PaymentGateway } from '../../integrations/payment-gateway';
+import { apiKeyGuard } from '../../shared/http/api-key';
 import { validate } from '../../shared/http/validate';
 import {
   createPaymentController,
@@ -14,13 +15,20 @@ import {
   simulatePaymentSchema,
 } from './payment.schemas';
 
+export interface PaymentRoutesOptions extends PaymentControllerOptions {
+  apiKey: string;
+}
+
 export function createPaymentRoutes(
   gateway: PaymentGateway,
   providerName: string,
-  options: PaymentControllerOptions,
+  options: PaymentRoutesOptions,
 ): Router {
   const routes = Router();
-  const controller = createPaymentController(gateway, providerName, options);
+  const controller = createPaymentController(gateway, providerName, {
+    enableSimulation: options.enableSimulation,
+  });
+  const adminGuard = apiKeyGuard(options.apiKey);
 
   routes.post(
     '/orders/:id/payments',
@@ -51,6 +59,7 @@ export function createPaymentRoutes(
 
   routes.post(
     '/payments/:id/simulate',
+    adminGuard,
     validate({ params: paymentParamsSchema, body: simulatePaymentSchema }),
     controller.simulate,
   );

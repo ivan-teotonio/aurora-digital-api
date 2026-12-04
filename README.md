@@ -1,1 +1,764 @@
-# aurora-digital-api
+# Aurora Digital API
+
+[![CI](https://github.com/ivan-teotonio/aurora-digital-api/actions/workflows/ci.yml/badge.svg)](https://github.com/ivan-teotonio/aurora-digital-api/actions/workflows/ci.yml)
+![Node.js](https://img.shields.io/badge/Node.js-22-339933?logo=node.js&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+
+API back-end de uma loja de produtos digitais com pedidos e pagamentos PIX. O projeto
+foi construído para o teste técnico da Juntos Se Faz e integra o gateway de staging
+`https://www.juntosefaz.com.br/gateway/api/v1`.
+
+O objetivo é demonstrar, em um escopo pequeno e bem acabado:
+
+- modelagem relacional com integridade e histórico;
+- criação de pedidos com cálculo de total no servidor e snapshot de preço;
+- pagamento PIX com idempotência, máquina de estados e sincronização;
+- adapter para o gateway, testável sem rede;
+- API documentada em OpenAPI/Swagger;
+- execução reproduzível com Docker Compose;
+- testes automatizados e integração contínua.
+
+---
+
+## Sumário
+
+- [Stack](#stack)
+- [Arquitetura](#arquitetura)
+- [Fluxo de pagamento PIX](#fluxo-de-pagamento-pix)
+- [Como executar com Docker](#como-executar-com-docker)
+- [Como executar localmente](#como-executar-localmente)
+- [Dados de seed](#dados-de-seed)
+- [Variáveis de ambiente](#variáveis-de-ambiente)
+- [Endpoints](#endpoints)
+- [Integração com a Juntos Se Faz](#integração-com-a-juntos-se-faz)
+- [Swagger](#swagger)
+- [Testes](#testes)
+- [CI](#ci)
+- [Uso de IA](#uso-de-ia)
+- [Decisões e trade-offs](#decisões-e-trade-offs)
+- [Limitações conhecidas](#limitações-conhecidas)
+- [Evidência de integração real](#evidência-de-integração-real)
+- [Estrutura do repositório](#estrutura-do-repositório)
+
+---
+
+## Stack
+
+| Camada | Tecnologia |
+|---|---|
+| Runtime | Node.js 22 |
+| Linguagem | TypeScript em modo `strict` |
+| HTTP | Express 5 |
+| Validação | Zod |
+| ORM | Prisma 6 |
+| Banco | PostgreSQL 16 |
+| Logs | Pino + pino-http |
+| Testes | Vitest + Supertest |
+| Documentação | OpenAPI 3 + Swagger UI |
+| Container | Docker multi-stage + Docker Compose |
+| CI | GitHub Actions |
+
+Valores monetários são inteiros em centavos (`priceInCents`, `totalInCents`,
+`amountInCents`). A conversão para decimal acontece apenas na borda do gateway.
+IDs são UUID v4.
+
+---
+
+## Arquitetura
+
+Monolito em camadas, com o provedor de pagamento atrás de uma interface. A escolha
+prioriza clareza, testabilidade e prazo, sem impedir uma evolução futura para
+Clean Architecture.
+
+```mermaid
+flowchart LR
+  Client["Cliente HTTP<br/>Swagger / curl"] --> App["Express 5"]
+  App --> Middlewares["Middlewares<br/>request id, logs, JSON, erros"]
+  Middlewares --> Routes["Routes + Controllers<br/>validação Zod"]
+  Routes --> Services["Services<br/>regras de negócio e transações"]
+  Services --> Repos["Repositories<br/>Prisma"]
+  Repos --> DB[("PostgreSQL 16")]
+  Services --> Gateway["PaymentGateway<br/>(interface)"]
+  Gateway --> Juntos["JuntosEfazGateway<br/>HTTP staging"]
+  Gateway --> Fake["FakePaymentGateway<br/>demo e testes"]
+```
+
+Cada módulo segue o mesmo desenho:
+
+```text
+src/modules/<módulo>/
+  <módulo>.routes.ts       # define rotas e middlewares
+  <módulo>.controller.ts   # traduz HTTP <-> serviço
+  <módulo>.service.ts      # regras de negócio e transações
+  <módulo>.repository.ts   # acesso ao banco via Prisma
+  <módulo>.schemas.ts      # contratos de entrada com Zod
+```
+
+O acesso ao gateway fica em `src/integrations/`:
+
+- `payment-gateway.ts` — interface `PaymentGateway`, tipos e mapeamento de status;
+- `juntos-efaz.gateway.ts` — adapter HTTP real, com timeout e tratamento de erros;
+- `fake-payment.gateway.ts` — adapter em memória para demonstração e testes sem rede.
+
+`createApp()` aceita injeção de `paymentGateway`, `paymentProvider`,
+`enableSimulation` e `apiKey`, o que permite testar a API sem variáveis globais e
+sem chamar o provedor real.
+
+### Modelo de dados
+
+```text
+Customer 1 ─── N Order 1 ─── N OrderItem
+                    │
+                    └── N Payment 1 ─── N PaymentEvent
+```
+
+- `OrderItem` guarda o snapshot de nome e preço unitário do produto.
+- `PaymentEvent` registra cada transição de status, a origem (`API`, `GATEWAY`,
+  `SIMULATION`, `WEBHOOK`) e metadados não sensíveis.
+- O banco local é a fonte da verdade. O staging do gateway não persiste dados.
+
+---
+
+## Fluxo de pagamento PIX
+
+```mermaid
+sequenceDiagram
+  participant C as Cliente
+  participant A as API
+  participant D as PostgreSQL
+  participant G as Gateway
+
+  C->>A: POST /api/v1/orders/{id}/payments
+  A->>D: valida pedido PENDING_PAYMENT e ausência de PENDING
+  A->>G: POST /payments (amount, reference, method=pix)
+  G-->>A: id, status, pix_code
+  A->>D: transação: Payment + PaymentEvent
+  A-->>C: 201 com status PENDING e pixCode
+  C->>A: POST /api/v1/payments/{id}/simulate (se habilitado)
+  A->>G: POST /payments/{providerId}/approve
+  G-->>A: status approved
+  A->>D: transação: Payment APPROVED + Order PAID + evento
+  A-->>C: 200 com payment e order atualizados
+```
+
+1. O pedido é criado com total calculado no servidor e snapshot dos produtos.
+2. A criação do pagamento valida o estado do pedido e a ausência de outro
+   pagamento `PENDING`.
+3. O `id` local do pagamento é gerado antes da chamada e enviado como
+   `reference` ao gateway.
+4. O gateway devolve `id`, `status` e `pix_code`; o pagamento e o primeiro
+   evento são gravados em uma transação.
+5. A aprovação (`sync` ou `simulate`) atualiza pagamento e pedido na mesma
+   transação. O pedido só vira `PAID` junto com o pagamento `APPROVED`.
+6. O cancelamento do pedido grava o estado local primeiro e chama o gateway
+   depois do commit, em modo *best effort*.
+
+---
+
+## Como executar com Docker
+
+Pré-requisitos: Docker Engine/Desktop com Docker Compose v2.
+
+### Demonstração sem credenciais (recomendado para avaliar)
+
+Usa o provedor `fake`, que não acessa a internet e permite simular aprovação,
+recusa e cancelamento.
+
+```bash
+PAYMENT_PROVIDER=fake ENABLE_SIMULATION=true docker compose up --build
+```
+
+No PowerShell:
+
+```powershell
+$env:PAYMENT_PROVIDER='fake'; $env:ENABLE_SIMULATION='true'; docker compose up --build
+```
+
+O comando sobe o PostgreSQL, aplica as migrations, executa o seed e inicia a API.
+Na primeira execução pode levar alguns minutos por causa do build da imagem.
+
+### Com o gateway real de staging
+
+Crie o `.env` local a partir do exemplo e preencha o token **somente no seu
+ambiente**:
+
+```bash
+cp .env.example .env
+# edite .env: PAYMENT_PROVIDER=juntos-efaz e JUNTOS_EFAZ_TOKEN=<seu-token>
+docker compose up --build
+```
+
+`JUNTOS_EFAZ_TOKEN` nunca deve ser commitado, enviado em mensagens, impresso em
+logs ou incluído no README. O arquivo `.env` está no `.gitignore`.
+
+### URLs
+
+| Recurso | URL |
+|---|---|
+| API | `http://localhost:3000` |
+| Swagger UI | `http://localhost:3000/docs` |
+| OpenAPI JSON | `http://localhost:3000/openapi.json` |
+| Health | `http://localhost:3000/health` |
+| Readiness | `http://localhost:3000/ready` |
+
+### Comandos úteis
+
+```bash
+docker compose logs -f api     # acompanha os logs
+docker compose down            # para os containers
+docker compose down -v         # para e remove o volume do banco
+```
+
+O Compose usa `env_file: .env` quando o arquivo existe. As variáveis
+`PAYMENT_PROVIDER`, `ENABLE_SIMULATION` e `API_KEY` também podem ser passadas
+pelo ambiente do shell, como no exemplo com `fake`.
+
+---
+
+## Como executar localmente
+
+Pré-requisitos: Node.js 22, npm e Docker (apenas para o banco).
+
+```bash
+cp .env.example .env
+docker compose up db -d
+npm ci
+npm run prisma:migrate
+npm run seed
+npm run dev
+```
+
+No PowerShell, use `Copy-Item .env.example .env` no lugar de `cp`.
+
+Para a demonstração local sem token, ajuste o `.env` para
+`PAYMENT_PROVIDER=fake` e `ENABLE_SIMULATION=true`. Com o provedor real, mantenha
+`PAYMENT_PROVIDER=juntos-efaz` e preencha `JUNTOS_EFAZ_TOKEN`.
+
+O script `dev` usa `tsx watch` e reinicia a API a cada alteração. Para rodar o
+build de produção:
+
+```bash
+npm run build
+npm start
+```
+
+Comandos disponíveis:
+
+| Comando | O que faz |
+|---|---|
+| `npm run dev` | Sobe a API em modo watch. |
+| `npm run build` | Compila TypeScript para `dist/`. |
+| `npm start` | Executa o build compilado. |
+| `npm test` | Executa a suíte uma vez. |
+| `npm run test:watch` | Executa a suíte em modo watch. |
+| `npm run lint` | Executa o ESLint. |
+| `npm run typecheck` | Verifica tipos sem gerar arquivos. |
+| `npm run prisma:generate` | Gera o Prisma Client. |
+| `npm run prisma:migrate` | Cria/aplica migrations em desenvolvimento. |
+| `npm run seed` | Executa o seed idempotente. |
+
+---
+
+## Dados de seed
+
+O seed é idempotente (`upsert`) e roda no `docker compose up` e nos testes.
+
+| Tipo | ID | Dados |
+|---|---|---|
+| Produto | `11111111-1111-4111-8111-111111111111` | E-book de Node.js — R$ 49,90 |
+| Produto | `22222222-2222-4222-8222-222222222222` | Template de API — R$ 49,90 |
+| Produto | `33333333-3333-4333-8333-333333333333` | Curso de TypeScript — R$ 99,90 |
+| Cliente | `44444444-4444-4444-8444-444444444444` | Cliente Demo — `cliente@aurora.dev` |
+
+Exemplo de pedido com os dados de seed:
+
+```bash
+curl -s -X POST http://localhost:3000/api/v1/orders \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "customerId": "44444444-4444-4444-8444-444444444444",
+    "items": [
+      { "productId": "11111111-1111-4111-8111-111111111111", "quantity": 2 }
+    ]
+  }'
+```
+
+---
+
+## Variáveis de ambiente
+
+O arquivo [`.env.example`](.env.example) contém todas as variáveis. Nenhum valor
+real de segredo é versionado.
+
+| Variável | Padrão | Descrição |
+|---|---|---|
+| `NODE_ENV` | `development` | `development`, `test` ou `production`. |
+| `PORT` | `3000` | Porta HTTP da API. |
+| `LOG_LEVEL` | `info` | Nível do Pino: `fatal`, `error`, `warn`, `info`, `debug`, `trace` ou `silent`. |
+| `DATABASE_URL` | `postgresql://aurora:aurora@localhost:5432/aurora?schema=public` | Conexão principal com o PostgreSQL. |
+| `TEST_DATABASE_URL` | `postgresql://aurora:aurora@localhost:5432/aurora_test?schema=public` | Banco isolado usado pela suíte. |
+| `PAYMENT_PROVIDER` | `juntos-efaz` | `juntos-efaz` (adapter HTTP real) ou `fake` (em memória). |
+| `JUNTOS_EFAZ_BASE_URL` | `https://www.juntosefaz.com.br/gateway/api/v1` | Base do gateway de staging. |
+| `JUNTOS_EFAZ_TOKEN` | vazio | Token Bearer do gateway. **Nunca versionar.** Vazio faz a criação de pagamento retornar `503 PAYMENT_PROVIDER_NOT_CONFIGURED`. |
+| `JUNTOS_EFAZ_TIMEOUT_MS` | `10000` | Timeout das chamadas ao gateway. |
+| `ENABLE_SIMULATION` | `false` | Habilita `POST /api/v1/payments/:id/simulate`. |
+| `API_KEY` | vazio | Chave opcional para rotas administrativas via header `x-api-key`. Vazia deixa a API aberta para avaliação. |
+| `CORS_ORIGIN` | `*` | Origem permitida pelo CORS. |
+| `RATE_LIMIT_WINDOW_MS` | `60000` | Janela do rate limit global, em milissegundos. |
+| `RATE_LIMIT_MAX` | `120` | Máximo de requisições por janela. |
+
+---
+
+## Endpoints
+
+Base: `/api/v1`. Datas em ISO 8601 UTC. Erros seguem o envelope:
+
+```json
+{
+  "error": {
+    "code": "ORDER_NOT_FOUND",
+    "message": "Pedido não encontrado",
+    "requestId": "3f1c2a4e-8f3b-4f60-9d0e-6a1b2c3d4e5f",
+    "details": {}
+  }
+}
+```
+
+| Método | Rota | Descrição | Observação |
+|---|---|---|---|
+| `GET` | `/health` | Status do processo HTTP. | Público. |
+| `GET` | `/ready` | Verifica a conexão com o banco. | Público. |
+| `POST` | `/api/v1/products` | Cria produto. | `x-api-key` quando `API_KEY` definida. |
+| `GET` | `/api/v1/products` | Lista produtos. | Filtros `active`, `search`, paginação. |
+| `GET` | `/api/v1/products/:id` | Detalha produto. | Público. |
+| `PATCH` | `/api/v1/products/:id` | Atualiza ou desativa produto. | Não existe `DELETE`; use `active: false`. |
+| `POST` | `/api/v1/customers` | Cria cliente. | Público. |
+| `GET` | `/api/v1/customers` | Lista clientes. | Paginação. |
+| `GET` | `/api/v1/customers/:id` | Detalha cliente. | Público. |
+| `POST` | `/api/v1/orders` | Cria pedido. | Total e snapshot no servidor. |
+| `GET` | `/api/v1/orders` | Lista pedidos. | Filtros `status`, `customerId`, paginação. |
+| `GET` | `/api/v1/orders/:id` | Detalha pedido. | Inclui cliente, itens, pagamentos e eventos. |
+| `POST` | `/api/v1/orders/:id/cancel` | Cancela pedido. | Cancela pagamento pendente em conjunto. |
+| `POST` | `/api/v1/orders/:id/payments` | Cria pagamento PIX. | `Idempotency-Key` opcional. |
+| `GET` | `/api/v1/payments` | Lista pagamentos. | Filtros `status`, `orderId`, paginação. |
+| `GET` | `/api/v1/payments/:id` | Detalha pagamento. | Inclui eventos em ordem cronológica. |
+| `POST` | `/api/v1/payments/:id/sync` | Sincroniza com o provedor. | Retorna `{ payment, order }`. |
+| `POST` | `/api/v1/payments/:id/simulate` | Simula aprovação, recusa ou cancelamento. | Exige `ENABLE_SIMULATION=true`. |
+
+### Idempotência do pagamento
+
+`POST /api/v1/orders/:id/payments` aceita o header `Idempotency-Key`
+(1 a 100 caracteres):
+
+- mesma chave no mesmo pedido → retorna o pagamento existente com `200`, sem
+  chamar o gateway novamente;
+- criação nova → `201`;
+- segundo pagamento `PENDING` para o mesmo pedido → `409`
+  `PAYMENT_ALREADY_PENDING` com `details.paymentId`;
+- pedido `PAID` ou `CANCELED` → `409 ORDER_NOT_PAYABLE`.
+
+Há um índice único parcial no banco garantindo no máximo um pagamento `PENDING`
+por pedido, mesmo sob concorrência.
+
+### Fluxo rápido com `curl`
+
+Com a API rodando com `PAYMENT_PROVIDER=fake` e `ENABLE_SIMULATION=true`. Os
+exemplos usam `node` apenas para extrair os IDs do JSON; você também pode
+copiá-los manualmente ou fazer o mesmo fluxo pelo Swagger.
+
+```bash
+# 1. cria o pedido (guarde o id retornado)
+ORDER_ID=$(curl -s -X POST http://localhost:3000/api/v1/orders \
+  -H 'Content-Type: application/json' \
+  -d '{"customerId":"44444444-4444-4444-8444-444444444444","items":[{"productId":"11111111-1111-4111-8111-111111111111","quantity":1}]}' \
+  | node -pe 'JSON.parse(require("fs").readFileSync(0)).id')
+
+# 2. cria o pagamento PIX
+PAYMENT_ID=$(curl -s -X POST "http://localhost:3000/api/v1/orders/$ORDER_ID/payments" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: pedido-demo-1' \
+  -d '{"method":"PIX"}' \
+  | node -pe 'JSON.parse(require("fs").readFileSync(0)).id')
+
+# 3. simula a aprovação
+curl -s -X POST "http://localhost:3000/api/v1/payments/$PAYMENT_ID/simulate" \
+  -H 'Content-Type: application/json' \
+  -d '{"outcome":"APPROVED"}'
+
+# 4. confirma que o pedido está PAID
+curl -s "http://localhost:3000/api/v1/orders/$ORDER_ID"
+```
+
+---
+
+## Integração com a Juntos Se Faz
+
+### Configuração
+
+```env
+PAYMENT_PROVIDER=juntos-efaz
+JUNTOS_EFAZ_BASE_URL=https://www.juntosefaz.com.br/gateway/api/v1
+JUNTOS_EFAZ_TOKEN=
+JUNTOS_EFAZ_TIMEOUT_MS=10000
+```
+
+- `juntos-efaz` usa o adapter HTTP real.
+- `fake` usa um adapter em memória, determinístico, sem rede. É o modo usado nos
+  testes e na demonstração do Docker.
+- Sem token, a API sobe normalmente, mas a criação de pagamento retorna
+  `503 PAYMENT_PROVIDER_NOT_CONFIGURED`.
+
+### Autenticação
+
+Todas as chamadas ao gateway usam:
+
+```http
+Authorization: Bearer <token>
+Accept: application/json
+Content-Type: application/json
+```
+
+O token fica apenas no `.env` local. Ele não é retornado pela API, não aparece no
+Swagger e não é registrado nos logs.
+
+### Endpoints usados
+
+| Ação | Método e caminho no gateway |
+|---|---|
+| Criar pagamento | `POST /payments` |
+| Consultar pagamento | `GET /payments/:id` |
+| Aprovar | `POST /payments/:id/approve` |
+| Recusar | `POST /payments/:id/decline` |
+| Cancelar | `POST /payments/:id/cancel` |
+
+### Criação
+
+O valor é enviado em reais, convertido a partir dos centavos apenas no adapter:
+
+```json
+{
+  "amount": 149.7,
+  "currency": "BRL",
+  "reference": "<uuid do pagamento local>",
+  "method": "pix",
+  "description": "Pedido <uuid do pedido>"
+}
+```
+
+A resposta precisa conter `id` e `status`; `pix_code` (ou `pixCode`) é
+persistido quando presente. O pagamento e o evento inicial são gravados em
+transação.
+
+### Sincronização (`sync`)
+
+- Consulta `GET /payments/:providerPaymentId`.
+- Se o status mudou e a transição é válida, atualiza pagamento, grava evento e,
+  quando o novo status é `APPROVED`, marca o pedido como `PAID` na mesma
+  transação.
+- Se o status é desconhecido ou igual ao atual, mantém o estado e só atualiza
+  `lastSyncedAt`.
+- Pedido `CANCELED` com aprovação tardia → `409 ORDER_CANCELED`, sem alterar o
+  pedido.
+- Pagamento sem `providerPaymentId` → `409 PAYMENT_NOT_SYNCABLE`.
+
+### Simulação (`simulate`)
+
+O staging não persiste os pagamentos. Por isso a simulação:
+
+- exige `ENABLE_SIMULATION=true`;
+- exige `x-api-key` quando `API_KEY` está configurada;
+- chama a ação correspondente (`approve`, `decline` ou `cancel`);
+- usa o **status retornado pela ação** para aplicar a transição local;
+- faz um `GET` de confirmação apenas como melhor esforço e grava
+  `confirmationStatus` no metadata do evento;
+- é uma ferramenta de demonstração, não uma regra de produção.
+
+### Cancelamento
+
+`POST /api/v1/orders/:id/cancel`:
+
+1. cancela localmente o pedido e o pagamento `PENDING` na mesma transação;
+2. grava o evento de cancelamento;
+3. chama o gateway depois do commit, em modo *best effort*;
+4. se o gateway falhar, o cancelamento local permanece consistente e a falha é
+   registrada em log.
+
+Pedido `PAID` não pode ser cancelado (`409 ORDER_NOT_CANCELABLE`).
+
+### Mapeamento de status
+
+| Status do gateway | Status local |
+|---|---|
+| `pending` | `PENDING` |
+| `approved` | `APPROVED` |
+| `declined` | `DECLINED` |
+| `failed` | `FAILED` |
+| `cancelled` / `canceled` | `CANCELED` |
+| `refunded` | `REFUNDED` |
+| desconhecido | mantém o status atual e registra aviso |
+
+### Erros do gateway
+
+| Situação | Resposta da API |
+|---|---|
+| Token ausente | `503 PAYMENT_PROVIDER_NOT_CONFIGURED` |
+| Timeout ou falha de rede | `502 PAYMENT_PROVIDER_UNAVAILABLE` |
+| `401`/`403` do gateway | `502 PAYMENT_PROVIDER_AUTH_ERROR` |
+| `422` do gateway | `422 PAYMENT_PROVIDER_REJECTED` |
+| `429` do gateway | `503 PAYMENT_PROVIDER_RATE_LIMITED` |
+| `5xx` do gateway | `502 PAYMENT_PROVIDER_ERROR` |
+| Resposta sem `id`/`status` | `502 PAYMENT_PROVIDER_INVALID_RESPONSE` |
+
+Não há retry automático no `POST` de criação, para evitar pagamentos duplicados.
+O cliente pode repetir com `Idempotency-Key`. Consultas `GET` podem ter no
+máximo uma tentativa adicional em caso de erro transitório.
+
+---
+
+## Swagger
+
+Com a API no ar, abra:
+
+- **Swagger UI:** `http://localhost:3000/docs`
+- **OpenAPI JSON:** `http://localhost:3000/openapi.json`
+
+A especificação fica em [`docs/openapi.yaml`](docs/openapi.yaml) e cobre todos os
+endpoints do MVP, schemas, exemplos, códigos de erro e o esquema de segurança
+`ApiKeyAuth` (`x-api-key`).
+
+Para testar pelo Swagger:
+
+1. suba a API com `PAYMENT_PROVIDER=fake` e `ENABLE_SIMULATION=true`;
+2. abra `/docs`;
+3. use os IDs do seed para criar um pedido;
+4. crie o pagamento em `POST /api/v1/orders/{id}/payments`;
+5. simule a aprovação em `POST /api/v1/payments/{id}/simulate`;
+6. consulte o pedido em `GET /api/v1/orders/{id}` e confira `status: PAID`.
+
+Se `API_KEY` estiver definida, clique em **Authorize** e informe a chave antes de
+chamar as rotas administrativas. O botão **Try it out** executa chamadas reais
+contra o servidor configurado.
+
+A spec é validada automaticamente com `@apidevtools/swagger-parser` em
+`tests/integration/docs.test.ts`.
+
+---
+
+## Testes
+
+```bash
+npm test
+```
+
+A suíte usa:
+
+- **Vitest** para execução;
+- **Supertest** para as rotas HTTP;
+- PostgreSQL isolado em `TEST_DATABASE_URL` (padrão `aurora_test`);
+- `FakePaymentGateway`, sem token e sem internet;
+- `tests/global-setup.ts`, que roda `prisma migrate deploy` e o seed antes da
+  suíte;
+- `tests/setup.ts`, que força `PAYMENT_PROVIDER=fake`, `ENABLE_SIMULATION=true`,
+  `API_KEY` vazio e `LOG_LEVEL=silent`.
+
+Pré-requisito local:
+
+```bash
+docker compose up db -d
+```
+
+O `docker/init.sql` cria o banco `aurora_test` na primeira inicialização do
+volume. Se o volume já existir sem esse banco, crie-o manualmente ou recrie o
+volume com `docker compose down -v`.
+
+Cobertura principal:
+
+- unidade: cálculo de total, conversão de centavos, paginação, máquina de
+  estados, mapeamento de status, adapter fake e env;
+- integração: produtos, clientes, pedidos, cancelamento, pagamentos,
+  idempotência, sincronização, simulação, erros de validação, erros do provedor,
+  health/ready e OpenAPI.
+
+Validações usadas antes de cada entrega:
+
+```bash
+npm run lint
+npm run typecheck
+npm run build
+```
+
+---
+
+## CI
+
+O workflow de CI fica em `.github/workflows/ci.yml` e roda em `push` e
+`pull_request` para a `main`.
+
+Etapas:
+
+1. checkout do repositório;
+2. Node.js 22 com cache do npm;
+3. `npm ci`;
+4. `npx prisma generate` e `npx prisma validate`;
+5. `npm run lint`;
+6. `npm run typecheck`;
+7. PostgreSQL 16 como service container, com healthcheck;
+8. `npx prisma migrate deploy` no banco do CI;
+9. `npm test`;
+10. `npm run build`;
+11. `docker compose config` para validar o Compose.
+
+O CI não usa `JUNTOS_EFAZ_TOKEN`, não chama o staging real e não faz deploy. Os
+testes rodam com `PAYMENT_PROVIDER=fake`.
+
+O badge no topo deste README aponta para o workflow. Ele fica verde quando o
+pipeline passa na `main`.
+
+---
+
+## Uso de IA
+
+A IA foi usada como apoio ao desenvolvimento, com revisão e validação humanas em
+cada etapa.
+
+**Ferramentas e referências**
+
+- OpenCode com agente de IA, durante o planejamento, implementação e revisão.
+- Documentação oficial das bibliotecas usadas: Node.js, Express, Prisma, Zod,
+  Vitest, Supertest, Swagger/OpenAPI.
+- Contrato do gateway descrito no material do desafio.
+
+**O que foi assistido**
+
+- estrutura inicial do projeto, configuração de TypeScript, ESLint, Vitest e
+  Docker;
+- schemas Zod, controllers, services, repositories e tratamento de erros;
+- adapter do gateway, máquina de estados, idempotência e transações;
+- testes unitários e de integração, incluindo cenários de erro;
+- especificação OpenAPI, Swagger UI, README e documento de decisões.
+
+**Como foi revisado e validado**
+
+- leitura e ajuste de cada arquivo gerado;
+- execução da suíte completa, `lint`, `typecheck` e `build`;
+- smoke test local do build compilado, incluindo `/health`, `/ready`,
+  `/openapi.json`, `/docs` e assets do Swagger;
+- validação da especificação OpenAPI com `swagger-parser`;
+- conferência dos contratos e decisões contra o PRD e o plano do projeto;
+- execução manual do fluxo no Swagger e/ou `curl` com o provedor `fake`.
+
+**Segredos**
+
+O token real do gateway nunca foi enviado ao agente, colocado no repositório,
+impresso em logs ou incluído em exemplos. Ele existe apenas no `.env` local, que
+está no `.gitignore`. O `.env.example` mantém o campo vazio.
+
+As decisões técnicas e o roteiro para explicar o projeto estão em
+[`docs/decisoes.md`](docs/decisoes.md).
+
+---
+
+## Decisões e trade-offs
+
+Resumo; a justificativa completa está em [`docs/decisoes.md`](docs/decisoes.md).
+
+| Decisão | Alternativa considerada | Por que |
+|---|---|---|
+| Monolito em camadas | Clean Architecture | Prazo, clareza e escopo; fácil de explicar. |
+| Express 5 | Fastify/Nest | Simples, comum no mercado e suficiente. |
+| Zod | class-validator/Joi | Schema declarativo e integração natural com TypeScript. |
+| Prisma 6 | Prisma 7 / query builder | Migrations e tipagem; a linha 6 evita a mudança para ESM e driver adapters. |
+| Valores em centavos | Decimal/float | Evita erro de arredondamento. |
+| UUID v4 | Serial inteiro | Não expõe sequência e facilita integração. |
+| Snapshot do produto no pedido | Referenciar só o produto | Preserva o preço e o nome históricos. |
+| Gateway atrás de interface | Chamar HTTP direto no service | Permite trocar o provedor e testar sem rede. |
+| Provedor `fake` | Só o staging | Testes e demonstração sem token, internet ou limite de requisições. |
+| Sem retry no `POST` | Retry automático | Evita pagamentos duplicados; o cliente usa idempotência. |
+| API key opcional | JWT | Não há sistema de usuários; atende ao escopo sem inventar login. |
+| Banco local como fonte da verdade | Confiar no staging | O staging não persiste pagamentos. |
+| Cancelamento local primeiro | Cancelar no gateway primeiro | O pedido não fica bloqueado por indisponibilidade do provedor. |
+| OpenAPI manual em YAML | Geração automática | Controle sobre exemplos, erros e descrições. |
+| CI no GitHub Actions | Só validação local | Prova que instala, testa e compila fora da máquina do candidato. |
+
+---
+
+## Limitações conhecidas
+
+- **Staging não persiste:** o gateway de staging não guarda pagamentos e pode
+  continuar retornando `pending`. A simulação usa o status da ação e o banco
+  local é a fonte da verdade.
+- **Sem webhook real:** o staging não oferece webhook. O enum
+  `PaymentEventSource` já prevê `WEBHOOK`, mas não há receptor implementado.
+- **Sem autenticação de cliente:** o cadastro de cliente existe para vincular
+  pedidos e demonstrar integridade referencial. Não há login, sessão ou JWT.
+- **API key opcional:** protege rotas administrativas quando configurada; sem
+  `API_KEY`, a API fica aberta para facilitar a avaliação.
+- **Somente PIX:** não há cartão, boleto ou outras formas de pagamento.
+- **Reembolso não exposto:** a máquina de estados permite `APPROVED → REFUNDED`,
+  mas não há endpoint de reembolso no MVP.
+- **Sem retry no `POST` de pagamento:** decisão deliberada para evitar
+  duplicidade; use `Idempotency-Key`.
+- **Sem deploy/CD:** a entrega é local, via Docker Compose. Não há URL pública.
+- **Limite do gateway:** o staging limita 120 requisições por minuto por IP.
+- **`npm audit`:** são reportadas 4 vulnerabilidades `high` transitivas na
+  cadeia de ferramentas do Prisma 6 (`@prisma/config`, `deepmerge-ts`, `effect`).
+  A correção sugerida exige Prisma 7, que muda o modelo de módulos e a
+  configuração do client. O risco está no tooling de desenvolvimento, não no
+  runtime da API; a dependência foi fixada na linha 6 de forma consciente e deve
+  ser reavaliada.
+- **Evidência real:** depende do token de staging configurado localmente. O
+  roteiro para registrar a evidência está abaixo.
+
+---
+
+## Evidência de integração real
+
+Quando houver token de staging no `.env` local, execute o fluxo uma vez com
+`PAYMENT_PROVIDER=juntos-efaz` e registre aqui apenas dados não sensíveis:
+data, endpoints usados e resultado. **Nunca** inclua o token, o header
+`Authorization`, o código PIX completo ou qualquer credencial.
+
+| Data | Ambiente | Operações | Resultado |
+|---|---|---|---|
+| _a preencher na validação final_ | staging Juntos Se Faz | `POST /payments`, `GET /payments/:id`, `POST /payments/:id/approve` | _a preencher_ |
+
+---
+
+## Estrutura do repositório
+
+```text
+.
+├── .github/workflows/        # CI (GitHub Actions)
+├── docker/
+│   └── init.sql              # cria o banco de teste
+├── docs/
+│   ├── openapi.yaml          # especificação OpenAPI 3
+│   └── decisoes.md           # decisões e roteiro de entrevista
+├── prisma/
+│   ├── schema.prisma         # modelos, enums e índices
+│   ├── migrations/           # migrations versionadas
+│   └── seed.ts               # seed idempotente
+├── src/
+│   ├── app.ts                # monta o Express
+│   ├── server.ts             # sobe o servidor
+│   ├── config/env.ts         # validação do ambiente com Zod
+│   ├── docs/swagger.ts       # Swagger UI e /openapi.json
+│   ├── integrations/         # interface e adapters do gateway
+│   ├── modules/              # products, customers, orders, payments
+│   └── shared/               # erros, HTTP, logger, dinheiro, Prisma
+├── tests/
+│   ├── unit/                 # regras puras e adapters
+│   └── integration/          # rotas, banco e fluxos completos
+├── .env.example
+├── docker-compose.yml
+├── Dockerfile
+└── package.json
+```
+
+---
+
+## Licença
+
+Projeto privado, sem licença de uso (`UNLICENSED`), desenvolvido para avaliação
+técnica.

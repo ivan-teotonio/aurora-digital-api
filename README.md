@@ -588,6 +588,21 @@ npm run typecheck
 npm run build
 ```
 
+### Smoke test
+
+Com a API no ar e a simulação habilitada:
+
+```bash
+PAYMENT_PROVIDER=fake ENABLE_SIMULATION=true docker compose up --build -d
+npm run smoke
+docker compose down
+```
+
+O script cria produto, cliente, pedido e pagamento, simula a aprovação, confere
+que o pedido ficou `PAID` e imprime `SMOKE OK`. Ele usa
+`http://localhost:3000` por padrão; defina `SMOKE_BASE_URL` para apontar para
+outra URL e `API_KEY` quando a chave estiver configurada.
+
 ---
 
 ## CI
@@ -707,8 +722,8 @@ Resumo; a justificativa completa está em [`docs/decisoes.md`](docs/decisoes.md)
   configuração do client. O risco está no tooling de desenvolvimento, não no
   runtime da API; a dependência foi fixada na linha 6 de forma consciente e deve
   ser reavaliada.
-- **Evidência real:** depende do token de staging configurado localmente. O
-  roteiro para registrar a evidência está abaixo.
+- **Evidência real:** fluxo executado em 03/12/2026 contra o staging da Juntos
+  Se Faz; resultado registrado abaixo.
 
 ---
 
@@ -721,7 +736,7 @@ data, endpoints usados e resultado. **Nunca** inclua o token, o header
 
 | Data | Ambiente | Operações | Resultado |
 |---|---|---|---|
-| _a preencher na validação final_ | staging Juntos Se Faz | `POST /payments`, `GET /payments/:id`, `POST /payments/:id/approve` | _a preencher_ |
+| 03/12/2026 | staging Juntos Se Faz | `POST /payments`, `POST /payments/:id/approve`, `GET /payments/:id`, `GET /orders/:id` | Pagamento `APPROVED`, pedido `PAID`; smoke `SMOKE OK` |
 
 ---
 

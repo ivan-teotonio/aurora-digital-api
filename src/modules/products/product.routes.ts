@@ -1,5 +1,6 @@
 import { Router } from 'express';
 
+import { apiKeyGuard } from '../../shared/http/api-key';
 import { validate } from '../../shared/http/validate';
 import { productController } from './product.controller';
 import {
@@ -9,28 +10,35 @@ import {
   updateProductSchema,
 } from './product.schemas';
 
-export const productRoutes = Router();
+export function createProductRoutes(apiKey: string): Router {
+  const routes = Router();
+  const adminGuard = apiKeyGuard(apiKey);
 
-productRoutes.post(
-  '/',
-  validate({ body: createProductSchema }),
-  productController.create,
-);
+  routes.post(
+    '/',
+    adminGuard,
+    validate({ body: createProductSchema }),
+    productController.create,
+  );
 
-productRoutes.get(
-  '/',
-  validate({ query: listProductsQuerySchema }),
-  productController.list,
-);
+  routes.get(
+    '/',
+    validate({ query: listProductsQuerySchema }),
+    productController.list,
+  );
 
-productRoutes.get(
-  '/:id',
-  validate({ params: productParamsSchema }),
-  productController.getById,
-);
+  routes.get(
+    '/:id',
+    validate({ params: productParamsSchema }),
+    productController.getById,
+  );
 
-productRoutes.patch(
-  '/:id',
-  validate({ params: productParamsSchema, body: updateProductSchema }),
-  productController.update,
-);
+  routes.patch(
+    '/:id',
+    adminGuard,
+    validate({ params: productParamsSchema, body: updateProductSchema }),
+    productController.update,
+  );
+
+  return routes;
+}

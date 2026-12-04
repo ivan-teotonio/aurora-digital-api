@@ -19,6 +19,15 @@ function isJsonSyntaxError(error: unknown): boolean {
   return error instanceof SyntaxError && 'body' in error;
 }
 
+function isPayloadTooLarge(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'type' in error &&
+    (error as { type?: unknown }).type === 'entity.too.large'
+  );
+}
+
 function mapError(error: unknown): MappedError {
   if (error instanceof AppError) {
     return {
@@ -54,6 +63,14 @@ function mapError(error: unknown): MappedError {
       statusCode: 400,
       code: 'INVALID_JSON',
       message: 'JSON inválido no corpo da requisição',
+    };
+  }
+
+  if (isPayloadTooLarge(error)) {
+    return {
+      statusCode: 413,
+      code: 'PAYLOAD_TOO_LARGE',
+      message: 'Corpo da requisição excede o limite permitido',
     };
   }
 

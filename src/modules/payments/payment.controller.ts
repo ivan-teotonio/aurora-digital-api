@@ -15,7 +15,6 @@ import { createPaymentService } from './payment.service';
 
 export interface PaymentControllerOptions {
   enableSimulation: boolean;
-  apiKey: string;
 }
 
 export function createPaymentController(
@@ -25,20 +24,12 @@ export function createPaymentController(
 ) {
   const paymentService = createPaymentService(gateway, providerName);
 
-  function requireSimulationAccess(req: Request): void {
+  function requireSimulationEnabled(): void {
     if (!options.enableSimulation) {
       throw new AppError(
         403,
         'SIMULATION_DISABLED',
         'Simulação de pagamento desabilitada',
-      );
-    }
-
-    if (options.apiKey && req.header('x-api-key') !== options.apiKey) {
-      throw new AppError(
-        401,
-        'UNAUTHORIZED',
-        'API key inválida ou ausente',
       );
     }
   }
@@ -82,7 +73,7 @@ export function createPaymentController(
     }),
 
     simulate: asyncHandler(async (req: Request, res: Response) => {
-      requireSimulationAccess(req);
+      requireSimulationEnabled();
 
       const { id } = req.params as unknown as PaymentParams;
       const { outcome } = req.body as SimulatePaymentInput;

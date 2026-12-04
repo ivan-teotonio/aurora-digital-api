@@ -6,3 +6,5 @@ process.env.PAYMENT_PROVIDER = 'fake';
 process.env.ENABLE_SIMULATION = 'true';
 process.env.API_KEY = '';
 process.env.LOG_LEVEL = 'silent';
+process.env.RATE_LIMIT_MAX = '10000';
+process.env.RATE_LIMIT_WINDOW_MS = '60000';

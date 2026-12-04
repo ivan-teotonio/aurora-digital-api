@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 
-import express, { type Express } from 'express';
+import cors, { type CorsOptions } from 'cors';
+import express, { type Express, type RequestHandler } from 'express';
+import { rateLimit } from 'express-rate-limit';
+import helmet from 'helmet';
 import pinoHttp from 'pino-http';
 
 import { env } from './config/env';
@@ -10,7 +13,7 @@ import { createPaymentGateway } from './integrations/payment-gateway.factory';
 import { customerRoutes } from './modules/customers/customer.routes';
 import { createOrderRoutes } from './modules/orders/order.routes';
 import { createPaymentRoutes } from './modules/payments/payment.routes';
-import { productRoutes } from './modules/products/product.routes';
+import { createProductRoutes } from './modules/products/product.routes';
 import { AppError } from './shared/errors/app-error';
 import { errorHandler } from './shared/errors/error-handler';
 import { logger } from './shared/logger';
@@ -23,6 +26,22 @@ export interface CreateAppOptions {
   paymentProvider?: string;
   enableSimulation?: boolean;
   apiKey?: string;
+  corsOrigin?: string;
+  rateLimitWindowMs?: number;
+  rateLimitMax?: number;
+}
+
+function buildCorsOptions(origin: string): CorsOptions {
+  const allowedOrigins = origin
+    .split(',')
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+
+  if (allowedOrigins.includes('*')) {
+    return { origin: true };
+  }
+
+  return { origin: allowedOrigins };
 }
 
 export function createApp(options: CreateAppOptions = {}): Express {
@@ -31,8 +50,25 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const paymentProvider = options.paymentProvider ?? env.PAYMENT_PROVIDER;
   const enableSimulation = options.enableSimulation ?? env.ENABLE_SIMULATION;
   const apiKey = options.apiKey ?? env.API_KEY;
+  const corsOrigin = options.corsOrigin ?? env.CORS_ORIGIN;
+  const rateLimitWindowMs =
+    options.rateLimitWindowMs ?? env.RATE_LIMIT_WINDOW_MS;
+  const rateLimitMax = options.rateLimitMax ?? env.RATE_LIMIT_MAX;
 
   app.disable('x-powered-by');
+
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          // Swagger UI is served over plain HTTP in local/Docker environments.
+          'upgrade-insecure-requests': null,
+        },
+      },
+    }),
+  );
+
+  app.use(cors(buildCorsOptions(corsOrigin)));
 
   app.use(
     pinoHttp({
@@ -56,7 +92,25 @@ export function createApp(options: CreateAppOptions = {}): Express {
     next();
   });
 
-  app.use(express.json());
+  app.use(express.json({ limit: '100kb' }));
+
+  const rateLimiter = rateLimit({
+    windowMs: rateLimitWindowMs,
+    limit: rateLimitMax,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler: (_req, _res, next) => {
+      next(
+        new AppError(
+          429,
+          'RATE_LIMITED',
+          'Limite de requisições excedido, tente novamente em instantes',
+        ),
+      );
+    },
+  });
+
+  app.use(rateLimiter as RequestHandler);
 
   app.get('/health', (_req, res) => {
     res.status(200).json({
@@ -78,7 +132,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   registerSwagger(app);
 
-  app.use('/api/v1/products', productRoutes);
+  app.use('/api/v1/products', createProductRoutes(apiKey));
   app.use('/api/v1/customers', customerRoutes);
   app.use('/api/v1/orders', createOrderRoutes(paymentGateway));
   app.use(
